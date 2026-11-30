@@ -2,7 +2,7 @@ from django.db.models import Count
 from django.shortcuts import render
 from django.utils import timezone
 from rest_framework.generics import ListCreateAPIView, RetrieveAPIView
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
 from rest_framework.generics import ListAPIView
 from rest_framework.response import Response
@@ -16,6 +16,9 @@ from .serializers import (
 )
 
 class ServiceListView(ListAPIView):
+    """The public service catalogue. Open to visitors so the website can show
+    services before sign-in; sending a request still needs an account."""
+    permission_classes = [AllowAny]
     serializer_class = ServiceSerializer
     queryset = Service.objects.filter(is_active=True)
 
