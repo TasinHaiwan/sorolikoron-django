@@ -5,7 +5,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import Customer, Representative
-from .models import ServiceRequest, TaskStatus
+from .models import Service, ServiceRequest, TaskStatus
 
 
 class TaskLifecycleNotificationTests(TestCase):
@@ -155,3 +155,23 @@ class RepTaskDetailViewTests(TestCase):
 
         response = self.client.get(f"/api/rep/tasks/{self.task.id}/")
         self.assertEqual(response.status_code, 404)
+
+
+class PublicServiceListTests(TestCase):
+    """The service catalogue is public (the website shows it to visitors);
+    a visitor still can't see or send service requests."""
+
+    def setUp(self):
+        Service.objects.create(title="Hall Office", order=0)
+        Service.objects.create(title="Retired service", order=1, is_active=False)
+        self.client = APIClient()
+
+    def test_visitor_can_list_active_services(self):
+        res = self.client.get("/api/services/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual([s["title"] for s in res.json()], ["Hall Office"])
+
+    def test_visitor_cannot_use_service_requests(self):
+        self.assertEqual(self.client.get("/api/service-requests/").status_code, 401)
+        res = self.client.post("/api/service-requests/", {"service_title": "Hall Office", "contact_number": "01712345678"}, format="json")
+        self.assertEqual(res.status_code, 401)

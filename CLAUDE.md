@@ -47,7 +47,7 @@ Virtualenv lives at `venv/` in the repo root — activate it before running any 
 | POST | `/api/auth/login/` | `TokenObtainPairView` | `AllowAny` |
 | POST | `/api/auth/refresh/` | `TokenRefreshView` | `AllowAny` |
 | POST | `/api/auth/representative-applications/` | `RepresentativeApplicationCreateView` | `AllowAny` |
-| GET | `/api/services/` | `ServiceListView` | `IsAuthenticated` (any profile) |
+| GET | `/api/services/` | `ServiceListView` | `AllowAny` (public catalogue — the website shows it to visitors) |
 | GET, POST | `/api/service-requests/` | `ServiceRequestListCreateView` | `IsAuthenticated, IsCustomer` |
 | GET | `/api/rep/tasks/` | `RepAssignedTasksView` | `IsAuthenticated, IsRepresentative` |
 | POST | `/api/rep/tasks/<id>/confirm/` | `RepConfirmTaskView` | `IsAuthenticated, IsRepresentative` |
