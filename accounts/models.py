@@ -70,6 +70,8 @@ class RepresentativeApplication(models.Model):
     Approving one provisions a User + Representative using the submitted
     credentials, so the applicant can then sign in normally; rejecting
     one just records the decision. No account exists until approved.
+    A customer can apply with the same email (and must give that account's
+    password): approval then adds the Representative to their existing User.
     """
     name = models.CharField(max_length=150)
     email = models.EmailField()

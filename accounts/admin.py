@@ -46,12 +46,15 @@ class RepresentativeApplicationAdmin(admin.ModelAdmin):
     def approve_applications(self, request, queryset):
         approved_count = 0
         for application in queryset.filter(status=RepresentativeApplicationStatus.PENDING):
-            if User.objects.filter(username__iexact=application.email).exists():
-                continue  # an account already exists for this email — needs manual review
-
-            user = User(username=application.email, email=application.email)
-            user.password = application.password_hash
-            user.save()
+            user = User.objects.filter(username__iexact=application.email).first()
+            if user is not None and hasattr(user, "representative"):
+                continue  # already a representative — needs manual review
+            if user is None:
+                user = User(username=application.email, email=application.email)
+                user.password = application.password_hash
+                user.save()
+            # Otherwise it's a customer applying with the same email: the application
+            # checked their password, and the representative account shares that login.
             Representative.objects.create(user=user, name=application.name)
 
             application.status = RepresentativeApplicationStatus.APPROVED

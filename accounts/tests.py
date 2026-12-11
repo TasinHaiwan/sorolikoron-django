@@ -8,7 +8,11 @@ from django.utils import timezone
 from datetime import timedelta
 from rest_framework.test import APIClient
 
-from .models import Customer, EmailVerificationCode, PasswordResetCode
+from .admin import RepresentativeApplicationAdmin
+from .models import (
+    Customer, EmailVerificationCode, PasswordResetCode, Representative, RepresentativeApplication,
+    RepresentativeApplicationStatus,
+)
 
 
 class PasswordResetRequestTests(TestCase):
@@ -188,10 +192,19 @@ class SignUpWithEmailCodeTests(TestCase):
         self.assertRegex(code, r"^\d{6}$")
         self.assertEqual(EmailVerificationCode.objects.filter(email="new@example.com").count(), 1)
 
-    def test_send_code_refuses_an_email_that_already_has_an_account(self):
-        User.objects.create_user(username="taken@example.com", email="taken@example.com", password="x")
+    def test_send_code_refuses_an_email_that_already_has_a_customer_account(self):
+        user = User.objects.create_user(username="taken@example.com", email="taken@example.com", password="x")
+        Customer.objects.create(user=user, name="Taken")
         response, _ = self._send_code("taken@example.com")
         self.assertEqual(response.status_code, 400)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_send_code_sends_a_representative_to_sign_in_instead(self):
+        user = User.objects.create_user(username="rep@example.com", email="rep@example.com", password="x")
+        Representative.objects.create(user=user, name="Rep")
+        response, _ = self._send_code("rep@example.com")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("Sign in with its password", response.json()["detail"])
         self.assertEqual(len(mail.outbox), 0)
 
     def test_send_code_reports_when_the_email_cannot_be_sent(self):
@@ -252,3 +265,123 @@ class SignUpWithEmailCodeTests(TestCase):
         for _ in range(3):
             self.assertEqual(self._send_code()[0].status_code, 200)
         self.assertEqual(self.client.post("/api/auth/register/send-code/", {"email": "new@example.com"}).status_code, 429)
+
+
+class SameEmailForCustomerAndRepresentativeTests(TestCase):
+    """One email can have one customer and one representative account, sharing
+    one password (one User with both profiles)."""
+
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        self.user = User.objects.create_user(username="rep@example.com", email="rep@example.com", password="rep-pass-1")
+        self.rep = Representative.objects.create(user=self.user, name="Rina Rep", phone="01711111111")
+
+    def _login(self, email="rep@example.com", password="rep-pass-1"):
+        return self.client.post("/api/auth/customer-login/", {"email": email, "password": password})
+
+    def test_a_representative_signing_in_as_a_customer_gets_a_customer_account(self):
+        response = self._login()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("access", response.json())
+        customer = Customer.objects.get(user=self.user)
+        self.assertEqual((customer.name, customer.phone), ("Rina Rep", "01711111111"))
+        self.assertEqual(response.json()["user"]["name"], "Rina Rep")
+
+    def test_signing_in_again_does_not_add_a_second_customer_account(self):
+        self._login()
+        self.assertEqual(self._login().status_code, 200)
+        self.assertEqual(Customer.objects.filter(user=self.user).count(), 1)
+
+    def test_email_is_matched_whatever_the_capitals(self):
+        self.assertEqual(self._login(email="  Rep@Example.com ").status_code, 200)
+
+    def test_a_wrong_password_is_refused_and_adds_nothing(self):
+        response = self._login(password="wrong-pass")
+        self.assertEqual(response.status_code, 401)
+        self.assertFalse(Customer.objects.filter(user=self.user).exists())
+
+    def test_customer_sign_in_works_for_an_ordinary_customer(self):
+        customer_user = User.objects.create_user(username="c@example.com", email="c@example.com", password="c-pass-1")
+        Customer.objects.create(user=customer_user, name="Cara")
+        response = self._login("c@example.com", "c-pass-1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Customer.objects.filter(user=customer_user).count(), 1)
+
+    def test_customer_sign_in_is_throttled(self):
+        for _ in range(10):
+            self._login(password="wrong-pass")
+        self.assertEqual(self._login().status_code, 429)
+
+    def test_me_describes_the_representative_by_default_and_the_customer_on_request(self):
+        Customer.objects.create(user=self.user, name="Rina as customer", phone="01822222222")
+        self.client.force_authenticate(self.user)
+
+        default = self.client.get("/api/auth/me/").json()
+        self.assertEqual(default["role"], "representative")
+        self.assertEqual(default["phone"], "01711111111")
+        self.assertIsNotNone(default["is_available"])
+
+        as_customer = self.client.get("/api/auth/me/?as=customer").json()
+        self.assertEqual(as_customer["role"], "customer")
+        self.assertEqual(as_customer["name"], "Rina as customer")
+        self.assertEqual(as_customer["phone"], "01822222222")
+
+    def test_updating_the_phone_as_customer_leaves_the_representative_alone(self):
+        Customer.objects.create(user=self.user, name="Rina", phone="")
+        self.client.force_authenticate(self.user)
+        response = self.client.patch("/api/auth/me/?as=customer", {"phone": "01933333333"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Customer.objects.get(user=self.user).phone, "01933333333")
+        self.rep.refresh_from_db()
+        self.assertEqual(self.rep.phone, "01711111111")
+
+
+class RepresentativeApplicationWithCustomerEmailTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = APIClient()
+        self.user = User.objects.create_user(username="cust@example.com", email="cust@example.com", password="cust-pass-1")
+        Customer.objects.create(user=self.user, name="Cust")
+
+    def _apply(self, email="cust@example.com", password="cust-pass-1"):
+        return self.client.post(
+            "/api/auth/representative-applications/", {"name": "Cust Rep", "email": email, "password": password},
+        )
+
+    def test_a_customer_can_apply_with_the_same_email_and_password(self):
+        self.assertEqual(self._apply().status_code, 201)
+
+    def test_a_customer_applying_with_a_different_password_is_refused(self):
+        response = self._apply(password="other-pass-1")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("password", response.json())
+        self.assertFalse(RepresentativeApplication.objects.exists())
+
+    def test_an_email_that_is_already_a_representative_is_refused(self):
+        Representative.objects.create(user=self.user, name="Already")
+        response = self._apply()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("email", response.json())
+
+    def test_approval_adds_the_representative_account_to_the_same_login(self):
+        self._apply()
+        admin_action = RepresentativeApplicationAdmin(RepresentativeApplication, None)
+        with mock.patch.object(RepresentativeApplicationAdmin, "message_user"):
+            admin_action.approve_applications(None, RepresentativeApplication.objects.all())
+
+        self.assertEqual(User.objects.filter(username="cust@example.com").count(), 1)
+        self.user.refresh_from_db()
+        self.assertTrue(hasattr(self.user, "customer"))
+        self.assertEqual(self.user.representative.name, "Cust Rep")
+        self.assertTrue(self.user.check_password("cust-pass-1"))
+        self.assertEqual(RepresentativeApplication.objects.get().status, RepresentativeApplicationStatus.APPROVED)
+
+    def test_approval_still_creates_a_new_login_for_a_new_email(self):
+        self._apply(email="brand-new@example.com", password="new-pass-1")
+        admin_action = RepresentativeApplicationAdmin(RepresentativeApplication, None)
+        with mock.patch.object(RepresentativeApplicationAdmin, "message_user"):
+            admin_action.approve_applications(None, RepresentativeApplication.objects.all())
+        user = User.objects.get(username="brand-new@example.com")
+        self.assertTrue(user.check_password("new-pass-1"))
+        self.assertFalse(hasattr(user, "customer"))
