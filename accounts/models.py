@@ -114,3 +114,34 @@ class PasswordResetCode(models.Model):
     @property
     def is_usable(self):
         return self.consumed_at is None and not self.is_expired and self.attempts < self.MAX_ATTEMPTS
+
+
+class EmailVerificationCode(models.Model):
+    """A one-time 6-digit code emailed to someone creating an account with
+    email and password, proving the address is theirs before the account
+    exists (so nobody can sign up with another person's email). Keyed by
+    email, since there's no user yet. Only the hash is stored; a new request
+    supersedes any pending code for that email (see SignUpCodeRequestView)."""
+
+    MAX_ATTEMPTS = 5
+
+    email = models.EmailField(db_index=True)
+    code_hash = models.CharField(max_length=128)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"sign-up code for {self.email} (created {self.created_at:%Y-%m-%d %H:%M})"
+
+    @property
+    def is_expired(self):
+        return timezone.now() >= self.expires_at
+
+    @property
+    def is_usable(self):
+        return self.consumed_at is None and not self.is_expired and self.attempts < self.MAX_ATTEMPTS

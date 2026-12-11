@@ -1,9 +1,10 @@
-from django.contrib.auth.hashers import make_password
+from django.contrib.auth.hashers import check_password, make_password
+from django.utils import timezone
 from django.contrib.auth.models import User
 from rest_framework import serializers
 
 from .models import (
-    Customer, RepresentativeApplication, RepresentativeApplicationStatus, RepresentativeSkill,
+    Customer, EmailVerificationCode, RepresentativeApplication, RepresentativeApplicationStatus, RepresentativeSkill,
 )
 
 
@@ -14,16 +15,45 @@ class RepresentativeSkillSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+SIGNUP_CODE_INVALID = "That code is invalid or has expired."
+
+
+def _new_account_email(value):
+    value = value.strip().lower()
+    if User.objects.filter(username__iexact=value).exists():
+        raise serializers.ValidationError("An account already exists for this email.")
+    return value
+
+
+class SignUpCodeRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+    def validate_email(self, value):
+        return _new_account_email(value)
+
+
 class RegisterSerializer(serializers.Serializer):
+    """Step 2 of email sign-up: the account is only created with the code
+    that SignUpCodeRequestView emailed to this address."""
+
     name = serializers.CharField(max_length=150)
     email = serializers.EmailField()
     password = serializers.CharField(min_length=6, write_only=True)
+    code = serializers.RegexField(r"^\d{6}$", write_only=True, error_messages={"invalid": "Enter the 6-digit code."})
 
     def validate_email(self, value):
-        value = value.strip().lower()
-        if User.objects.filter(username__iexact=value).exists():
-            raise serializers.ValidationError("An account already exists for this email.")
-        return value
+        return _new_account_email(value)
+
+    def validate(self, attrs):
+        pending = EmailVerificationCode.objects.filter(email=attrs["email"], consumed_at__isnull=True).first()
+        if pending is None or not pending.is_usable:
+            raise serializers.ValidationError({"code": [SIGNUP_CODE_INVALID]})
+        if not check_password(attrs["code"], pending.code_hash):
+            pending.attempts += 1
+            pending.save(update_fields=["attempts"])
+            raise serializers.ValidationError({"code": [SIGNUP_CODE_INVALID]})
+        attrs["verification"] = pending
+        return attrs
 
     def create(self, validated_data):
         user = User.objects.create_user(
@@ -32,6 +62,9 @@ class RegisterSerializer(serializers.Serializer):
             password=validated_data["password"],
         )
         Customer.objects.create(user=user, name=validated_data["name"])
+        verification = validated_data["verification"]
+        verification.consumed_at = timezone.now()
+        verification.save(update_fields=["consumed_at"])
         return user
 
 

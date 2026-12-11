@@ -16,15 +16,17 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .google_auth import verify_google_id_token
-from .models import Customer, PasswordResetCode
+from .models import Customer, EmailVerificationCode, PasswordResetCode
 from .serializers import (
     PasswordResetConfirmSerializer, PasswordResetRequestSerializer, RegisterSerializer,
-    RepresentativeApplicationSerializer, RepresentativeSkillSerializer, UpdatePhoneSerializer,
+    RepresentativeApplicationSerializer, RepresentativeSkillSerializer, SignUpCodeRequestSerializer,
+    UpdatePhoneSerializer,
 )
 
 logger = logging.getLogger(__name__)
 
 PASSWORD_RESET_CODE_TTL = timedelta(minutes=15)
+SIGNUP_CODE_TTL = timedelta(minutes=15)
 
 # Generic responses that don't reveal whether an email/code is valid.
 _RESET_REQUESTED_RESPONSE = Response(
@@ -61,6 +63,27 @@ class PasswordResetConfirmThrottle(SimpleRateThrottle):
         return self.cache_format % {"scope": self.scope, "ident": ident}
 
 
+class SignUpCodeRequestThrottle(SimpleRateThrottle):
+    """Keyed like the password-reset throttle: one address can't be flooded
+    with codes, and one IP can't spray many addresses."""
+
+    scope = "signup_code_request"
+
+    def get_cache_key(self, request, view):
+        ident = _email_from_request(request) or self.get_ident(request)
+        return self.cache_format % {"scope": self.scope, "ident": ident}
+
+
+class RegisterThrottle(SimpleRateThrottle):
+    """Limits guesses at the sign-up code (on top of its 5-attempt cap)."""
+
+    scope = "register"
+
+    def get_cache_key(self, request, view):
+        ident = _email_from_request(request) or self.get_ident(request)
+        return self.cache_format % {"scope": self.scope, "ident": ident}
+
+
 def _tokens_for(user):
     refresh = RefreshToken.for_user(user)
     customer = getattr(user, "customer", None)
@@ -75,9 +98,50 @@ def _tokens_for(user):
     }
 
 
+class SignUpCodeRequestView(APIView):
+    """Step 1 of creating an account with email and password: emails a
+    6-digit code proving the address belongs to the person signing up.
+    Step 2 is RegisterView, which only creates the account with that code.
+    (Google sign-in doesn't need this: Google has already checked the email.)"""
+
+    permission_classes = [AllowAny]
+    throttle_classes = [SignUpCodeRequestThrottle]
+
+    def post(self, request):
+        serializer = SignUpCodeRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        email = serializer.validated_data["email"]
+
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        # A fresh request supersedes any still-pending code for this email.
+        EmailVerificationCode.objects.filter(email=email, consumed_at__isnull=True).delete()
+        EmailVerificationCode.objects.create(
+            email=email, code_hash=make_password(code), expires_at=timezone.now() + SIGNUP_CODE_TTL,
+        )
+        try:
+            send_mail(
+                subject="Your Sorolikoron verification code",
+                message=(
+                    f"Your verification code is {code}.\n\n"
+                    "Enter it to finish creating your Sorolikoron account. It expires in 15 minutes.\n"
+                    "If you didn't try to sign up, you can ignore this email."
+                ),
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[email],
+            )
+        except Exception:
+            logger.exception("Failed to send sign-up verification email")
+            return Response(
+                {"detail": "We couldn't send the email. Please try again."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response({"detail": "We've sent a 6-digit code to your email."}, status=status.HTTP_200_OK)
+
+
 class RegisterView(CreateAPIView):
     serializer_class = RegisterSerializer
     permission_classes = [AllowAny]
+    throttle_classes = [RegisterThrottle]
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)

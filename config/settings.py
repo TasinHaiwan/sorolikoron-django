@@ -213,6 +213,8 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "password_reset_request": "3/min",
         "password_reset_confirm": "10/min",
+        "signup_code_request": "3/min",  # per email (else IP)
+        "register": "10/min",  # per email (else IP): guesses at the sign-up code
         "feedback": "10/hour",  # per user
     },
 }

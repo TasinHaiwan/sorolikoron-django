@@ -31,7 +31,7 @@ Virtualenv lives at `venv/` in the repo root — activate it before running any 
 - **`core`** — an empty `startapp` scaffold, never given models/views/urls. Not wired into `config/urls.py`. Dead weight; safe to remove if you notice it's still empty.
 
 **Auth is JWT (`djangorestframework-simplejwt`) — not Firebase, not session auth**, despite the project's name/history (see `git log`; it started as a Firebase-authenticated app on `main`/the initial commit and was fully converted on the `jwt-authentication` branch, now merged into `dev`). `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]` is `IsAuthenticated` globally — every view needs `AllowAny` explicitly if it should be open. Three ways to get a token pair:
-- `POST /api/auth/register/` (`accounts.views.RegisterView`, `AllowAny`) — name/email/password, creates a `User` + **`Customer`** profile. There is no equivalent self-service path for representatives — see `RepresentativeApplication` above; a rep only gets a `User` once an admin approves their application.
+- Email sign-up takes two calls. `POST /api/auth/register/send-code/` (`SignUpCodeRequestView`) emails a 6-digit code, stored hashed in `EmailVerificationCode` (15 minutes, 5 tries, a new request replaces the old one). It refuses an email that already has an account. `POST /api/auth/register/` (`accounts.views.RegisterView`, `AllowAny`) then takes name/email/password **plus that `code`**, and only then creates a `User` + **`Customer`** profile. This stops anyone signing up with someone else's email. Clients must send the code first: the mobile app's email sign-up needs this step too. There is no equivalent self-service path for representatives — see `RepresentativeApplication` above; a rep only gets a `User` once an admin approves their application.
 - `POST /api/auth/google/` (`GoogleLoginView`, `AllowAny`) — verifies a Google ID token against `GOOGLE_OAUTH_CLIENT_ID` (`accounts/google_auth.py`), `get_or_create`s a `User` by email, and — like register — always provisions a **Customer** profile if the user has none.
 - `POST /api/auth/login/` (SimpleJWT's stock `TokenObtainPairView`) — plain `username`/`password` (username = email). Works for both roles; a representative's `User`/`Representative` row is created by admin approval of their application (or, for one-off testing, by hand via Django admin/shell).
 - `POST /api/auth/refresh/` — stock `TokenRefreshView`.
@@ -41,7 +41,8 @@ Virtualenv lives at `venv/` in the repo root — activate it before running any 
 
 | Method | Path | View | Auth |
 |---|---|---|---|
-| POST | `/api/auth/register/` | `RegisterView` | `AllowAny` |
+| POST | `/api/auth/register/send-code/` | `SignUpCodeRequestView` | `AllowAny` (throttled 3/min per email) |
+| POST | `/api/auth/register/` | `RegisterView` | `AllowAny` (needs the emailed `code`; throttled 10/min) |
 | POST | `/api/auth/google/` | `GoogleLoginView` | `AllowAny` |
 | GET | `/api/auth/me/` | `MeView` | `IsAuthenticated` |
 | POST | `/api/auth/login/` | `TokenObtainPairView` | `AllowAny` |
