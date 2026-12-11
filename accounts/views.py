@@ -3,6 +3,7 @@ import secrets
 from datetime import timedelta
 
 from django.conf import settings
+from django.contrib.auth import authenticate
 from django.contrib.auth.hashers import check_password, make_password
 from django.contrib.auth.models import User
 from django.core.mail import send_mail
@@ -18,7 +19,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .google_auth import verify_google_id_token
 from .models import Customer, EmailVerificationCode, PasswordResetCode
 from .serializers import (
-    PasswordResetConfirmSerializer, PasswordResetRequestSerializer, RegisterSerializer,
+    CustomerLoginSerializer, PasswordResetConfirmSerializer, PasswordResetRequestSerializer, RegisterSerializer,
     RepresentativeApplicationSerializer, RepresentativeSkillSerializer, SignUpCodeRequestSerializer,
     UpdatePhoneSerializer,
 )
@@ -78,6 +79,16 @@ class RegisterThrottle(SimpleRateThrottle):
     """Limits guesses at the sign-up code (on top of its 5-attempt cap)."""
 
     scope = "register"
+
+    def get_cache_key(self, request, view):
+        ident = _email_from_request(request) or self.get_ident(request)
+        return self.cache_format % {"scope": self.scope, "ident": ident}
+
+
+class CustomerLoginThrottle(SimpleRateThrottle):
+    """Limits password guesses per email (the stock /api/auth/login/ has no limit)."""
+
+    scope = "customer_login"
 
     def get_cache_key(self, request, view):
         ident = _email_from_request(request) or self.get_ident(request)
@@ -150,6 +161,37 @@ class RegisterView(CreateAPIView):
         return Response(_tokens_for(user), status=status.HTTP_201_CREATED)
 
 
+class CustomerLoginView(APIView):
+    """Email + password sign-in for customers (the website). It is the same login
+    the representative app uses: one email can have one customer and one
+    representative account, sharing one password. So a representative who signs
+    in here gets a customer account added, as Google sign-in already does."""
+
+    permission_classes = [AllowAny]
+    throttle_classes = [CustomerLoginThrottle]
+
+    def post(self, request):
+        serializer = CustomerLoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = authenticate(
+            request, username=serializer.validated_data["email"], password=serializer.validated_data["password"],
+        )
+        if user is None:
+            # Same wording as SimpleJWT's /api/auth/login/.
+            return Response(
+                {"detail": "No active account found with the given credentials"},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+        if not hasattr(user, "customer"):
+            representative = getattr(user, "representative", None)
+            Customer.objects.create(
+                user=user,
+                name=representative.name if representative else "",
+                phone=representative.phone if representative else "",
+            )
+        return Response(_tokens_for(user), status=status.HTTP_200_OK)
+
+
 class GoogleLoginView(APIView):
     permission_classes = [AllowAny]
 
@@ -178,18 +220,34 @@ class GoogleLoginView(APIView):
         return Response(_tokens_for(user), status=status.HTTP_200_OK)
 
 
+def _profile_for(request):
+    """Which profile /me/ describes. One person can have both (same email, same
+    password): the customer website asks for ?as=customer, and otherwise the
+    representative profile wins, so the representative app keeps its
+    availability and skills."""
+    customer = getattr(request.user, "customer", None)
+    representative = getattr(request.user, "representative", None)
+    wanted = request.query_params.get("as")
+    if wanted == "customer":
+        return customer
+    if wanted == "representative":
+        return representative
+    return representative or customer
+
+
 class MeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        profile = getattr(request.user, "customer", None) or getattr(request.user, "representative", None)
+        profile = _profile_for(request)
+        is_rep = profile is not None and profile == getattr(request.user, "representative", None)
         skills = RepresentativeSkillSerializer(profile.skills.all(), many=True).data if hasattr(profile, "skills") else []
         return Response({
             "id": request.user.id,
             "email": request.user.email,
             "name": profile.name if profile else "",
             "phone": profile.phone if profile else "",
-            "role": "representative" if hasattr(request.user, "representative") else "customer",
+            "role": "representative" if is_rep else "customer",
             "is_available": getattr(profile, "is_available", None),
             "coverage_area": getattr(profile, "coverage_area", None),
             "skills": skills,
@@ -197,7 +255,7 @@ class MeView(APIView):
 
 
     def patch(self, request):
-        profile = getattr(request.user, "customer", None) or getattr(request.user, "representative", None)
+        profile = _profile_for(request)
         if profile is None:
             return Response({"detail": "No profile for this user."}, status=status.HTTP_404_NOT_FOUND)
         serializer = UpdatePhoneSerializer(data=request.data)

@@ -1,7 +1,7 @@
 from django.urls import path
 
 from .views import (
-    GoogleLoginView, MeView, PasswordResetConfirmView, PasswordResetRequestView, RegisterView,
+    CustomerLoginView, GoogleLoginView, MeView, PasswordResetConfirmView, PasswordResetRequestView, RegisterView,
     RepresentativeApplicationCreateView, SignUpCodeRequestView,
 )
 
@@ -9,6 +9,7 @@ urlpatterns = [
     path("register/send-code/", SignUpCodeRequestView.as_view(), name="register-send-code"),
     path("register/", RegisterView.as_view(), name="register"),
     path("google/", GoogleLoginView.as_view(), name="google-login"),
+    path("customer-login/", CustomerLoginView.as_view(), name="customer-login"),
     path("me/", MeView.as_view(), name="me"),
     path("password-reset/", PasswordResetRequestView.as_view(), name="password-reset-request"),
     path(

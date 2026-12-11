@@ -1,7 +1,7 @@
 from django.contrib.auth.hashers import check_password, make_password
 from django.utils import timezone
 from django.contrib.auth.models import User
-from rest_framework import serializers
+from rest_framework import exceptions, serializers
 
 from .models import (
     Customer, EmailVerificationCode, RepresentativeApplication, RepresentativeApplicationStatus, RepresentativeSkill,
@@ -18,10 +18,24 @@ class RepresentativeSkillSerializer(serializers.ModelSerializer):
 SIGNUP_CODE_INVALID = "That code is invalid or has expired."
 
 
+class ExistingLoginWithoutCustomer(exceptions.APIException):
+    """The email already has a login (a representative's, say) but no customer
+    account. One email can have one customer and one representative account,
+    sharing one password, so the person signs in with that password instead:
+    CustomerLoginView then adds the customer account."""
+
+    status_code = 409
+    default_detail = "This email already has a Sorolikoron account. Sign in with its password to use it as a customer too."
+    default_code = "existing_account"
+
+
 def _new_account_email(value):
     value = value.strip().lower()
-    if User.objects.filter(username__iexact=value).exists():
-        raise serializers.ValidationError("An account already exists for this email.")
+    user = User.objects.filter(username__iexact=value).first()
+    if user is not None:
+        if hasattr(user, "customer"):
+            raise serializers.ValidationError("An account already exists for this email.")
+        raise ExistingLoginWithoutCustomer()
     return value
 
 
@@ -68,20 +82,42 @@ class RegisterSerializer(serializers.Serializer):
         return user
 
 
+class CustomerLoginSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    password = serializers.CharField(write_only=True)
+
+    def validate_email(self, value):
+        return value.strip().lower()
+
+
 class RepresentativeApplicationSerializer(serializers.Serializer):
+    """A customer may apply with the same email: one email can have one customer
+    and one representative account, sharing one password, so they must give
+    that account's password. Approval then adds the representative account to
+    the same login."""
+
     name = serializers.CharField(max_length=150)
     email = serializers.EmailField()
     password = serializers.CharField(min_length=6, write_only=True)
 
     def validate_email(self, value):
         value = value.strip().lower()
-        if User.objects.filter(username__iexact=value).exists():
-            raise serializers.ValidationError("An account already exists for this email.")
         if RepresentativeApplication.objects.filter(
             email__iexact=value, status=RepresentativeApplicationStatus.PENDING
         ).exists():
             raise serializers.ValidationError("A request for this email is already pending review.")
         return value
+
+    def validate(self, attrs):
+        user = User.objects.filter(username__iexact=attrs["email"]).first()
+        if user is not None:
+            if hasattr(user, "representative"):
+                raise serializers.ValidationError({"email": ["An account already exists for this email."]})
+            if not user.check_password(attrs["password"]):
+                raise serializers.ValidationError(
+                    {"password": ["This email already has a Sorolikoron customer account. Enter that account's password."]}
+                )
+        return attrs
 
     def create(self, validated_data):
         return RepresentativeApplication.objects.create(

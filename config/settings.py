@@ -215,6 +215,7 @@ REST_FRAMEWORK = {
         "password_reset_confirm": "10/min",
         "signup_code_request": "3/min",  # per email (else IP)
         "register": "10/min",  # per email (else IP): guesses at the sign-up code
+        "customer_login": "10/min",  # per email (else IP): password guesses
         "feedback": "10/hour",  # per user
     },
 }
