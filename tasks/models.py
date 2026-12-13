@@ -13,6 +13,7 @@ class TaskStatus(models.TextChoices):
     PENDING = "pending", "Pending"
     CONFIRMED = "confirmed", "Confirmed"
     IN_PROGRESS = "in_progress", "In Progress"
+    ON_HOLD = "on_hold", "On Hold"  # set by admin only
     COMPLETED = "completed", "Completed"
     DISMISSED = "dismissed", "Dismissed"
 
@@ -125,10 +126,12 @@ def reset_status_on_reassignment(sender, instance, **kwargs):
         previous = ServiceRequest.objects.get(pk=instance.pk)
     except ServiceRequest.DoesNotExist:
         return
-    # Whenever admin assigns/replaces to a *new* rep, treat it as a fresh assignment
+    # Whenever admin assigns/replaces to a *new* rep, treat it as a fresh assignment,
+    # unless admin also picked a status in the same save: then that choice stands.
     if (instance.assigned_representative_id != previous.assigned_representative_id
             and instance.assigned_representative_id is not None):
-        instance.status = TaskStatus.PENDING
+        if instance.status == previous.status:
+            instance.status = TaskStatus.PENDING
         instance._notify_new_assignment = True
 
 
