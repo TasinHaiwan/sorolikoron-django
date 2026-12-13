@@ -5,7 +5,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from accounts.models import Customer, Representative
-from .models import Service, ServiceRequest, TaskStatus
+from .models import Service, ServiceRequest, TaskDismissal, TaskStatus
 
 
 class TaskLifecycleNotificationTests(TestCase):
@@ -175,3 +175,122 @@ class PublicServiceListTests(TestCase):
         self.assertEqual(self.client.get("/api/service-requests/").status_code, 401)
         res = self.client.post("/api/service-requests/", {"service_title": "Hall Office", "contact_number": "01712345678"}, format="json")
         self.assertEqual(res.status_code, 401)
+
+
+class OnHoldAndAdminStatusTests(TestCase):
+    """Admin can put any task in any status, "On hold" included."""
+
+    LIST_URL = "/admin/tasks/servicerequest/"
+
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(username="admin@example.com", password="pw")
+        self.client.force_login(self.admin_user)
+
+        self.customer_user = User.objects.create_user(username="jane@example.com", password="pw")
+        self.customer = Customer.objects.create(user=self.customer_user, name="Jane")
+        self.rep = self._rep("rep@example.com")
+
+        patcher = patch("tasks.notifications.dispatch_push")
+        self.dispatch = patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.task = self._task(assigned_representative=self.rep)
+
+    def _rep(self, username):
+        return Representative.objects.create(
+            user=User.objects.create_user(username=username, password="pw"), name=username,
+        )
+
+    def _task(self, **kwargs):
+        return ServiceRequest.objects.create(
+            requested_by=self.customer, service_title="Pipe repair", contact_number="0123456789", **kwargs,
+        )
+
+    def _api(self, user):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client
+
+    def _open_list(self):
+        """What the admin's browser would send back if Save were pressed untouched."""
+        formset = self.client.get(self.LIST_URL).context["cl"].formset
+        data = {f"form-{key}": formset.management_form[key].value() for key in ("TOTAL_FORMS", "INITIAL_FORMS")}
+        for form in formset:
+            data[form["id"].html_name] = form.instance.pk
+            for name in ("status", "assigned_representative"):
+                value = form[name].value()
+                data[form[name].html_name] = data[form[name].html_initial_name] = "" if value is None else value
+        data["_save"] = "Save"
+        return data
+
+    def _prefix(self, data, task):
+        return next(k[: -len("-id")] for k, v in data.items() if k.endswith("-id") and v == task.pk)
+
+    def _save_list(self, data):
+        self.assertEqual(self.client.post(self.LIST_URL, data).status_code, 302)
+        self.task.refresh_from_db()
+
+    def test_admin_can_move_a_task_from_any_status_to_any_status(self):
+        for before in TaskStatus.values:
+            for after in TaskStatus.values:
+                with self.subTest(before=before, after=after):
+                    ServiceRequest.objects.filter(pk=self.task.pk).update(status=before)
+                    data = self._open_list()
+                    data[f"{self._prefix(data, self.task)}-status"] = after
+                    self._save_list(data)
+                    self.assertEqual(self.task.status, after)
+
+    def test_the_list_page_really_sends_the_loaded_value_back(self):
+        html = self.client.get(self.LIST_URL).content.decode()
+        self.assertIn('name="initial-form-0-status"', html)
+        self.assertIn('name="initial-form-0-assigned_representative"', html)
+
+    def test_status_can_be_changed_on_the_tasks_own_page(self):
+        url = f"{self.LIST_URL}{self.task.pk}/change/"
+        form = self.client.get(url).context["adminform"].form
+        data = {name: form[name].value() or "" for name in form.fields if name != "is_custom"}
+        data |= {"status": "on_hold", "dismissals-TOTAL_FORMS": 0, "dismissals-INITIAL_FORMS": 0}
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, TaskStatus.ON_HOLD)
+
+    def test_saving_an_old_list_page_keeps_a_representatives_change(self):
+        other = self._task()
+        data = self._open_list()
+        ServiceRequest.objects.filter(pk=self.task.pk).update(status=TaskStatus.CONFIRMED)
+        data[f"{self._prefix(data, other)}-status"] = "on_hold"
+        self._save_list(data)
+        other.refresh_from_db()
+        self.assertEqual(other.status, TaskStatus.ON_HOLD)
+        self.assertEqual(self.task.status, TaskStatus.CONFIRMED)
+
+    def test_assigning_a_rep_on_an_old_list_page_still_starts_fresh(self):
+        data = self._open_list()
+        ServiceRequest.objects.filter(pk=self.task.pk).update(status=TaskStatus.IN_PROGRESS)
+        data[f"{self._prefix(data, self.task)}-assigned_representative"] = self._rep("rep2@example.com").pk
+        self._save_list(data)
+        self.assertEqual(self.task.status, TaskStatus.PENDING)
+
+    def test_a_status_picked_while_assigning_a_rep_is_kept(self):
+        data = self._open_list()
+        prefix = self._prefix(data, self.task)
+        data[f"{prefix}-assigned_representative"] = self._rep("rep2@example.com").pk
+        data[f"{prefix}-status"] = "on_hold"
+        self._save_list(data)
+        self.assertEqual(self.task.status, TaskStatus.ON_HOLD)
+
+    def test_customer_sees_an_on_hold_request_among_ongoing_ones(self):
+        ServiceRequest.objects.filter(pk=self.task.pk).update(status=TaskStatus.ON_HOLD)
+        res = self._api(self.customer_user).get("/api/service-requests/?ongoing=true")
+        self.assertEqual([r["status"] for r in res.json()], ["on_hold"])
+
+    def test_representative_sees_an_on_hold_task_but_cannot_act_on_it(self):
+        ServiceRequest.objects.filter(pk=self.task.pk).update(status=TaskStatus.ON_HOLD)
+        api = self._api(self.rep.user)
+        self.assertEqual([t["status"] for t in api.get("/api/rep/tasks/").json()], ["on_hold"])
+        for action in ("confirm", "undo-confirm", "start", "complete", "dismiss"):
+            res = api.post(f"/api/rep/tasks/{self.task.pk}/{action}/", {"reason": "other"}, format="json")
+            self.assertEqual(res.status_code, 400, action)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, TaskStatus.ON_HOLD)
+        self.assertFalse(TaskDismissal.objects.exists())

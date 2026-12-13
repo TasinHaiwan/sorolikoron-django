@@ -30,14 +30,14 @@ class HomeBannerListView(ListAPIView):
     queryset = HomeBanner.objects.filter(is_active=True)
 
 
-ONGOING_STATUSES = [TaskStatus.PENDING, TaskStatus.CONFIRMED, TaskStatus.IN_PROGRESS]
+ONGOING_STATUSES = [TaskStatus.PENDING, TaskStatus.CONFIRMED, TaskStatus.IN_PROGRESS, TaskStatus.ON_HOLD]
 
 
 class ServiceRequestListCreateView(ListCreateAPIView):
     """
     Supports optional filtering via query params, used by the customer
     app's home screen (ongoing only) and Activity tab (date range):
-    - `ongoing=true` — only pending/confirmed/in_progress requests.
+    - `ongoing=true` — only pending/confirmed/in_progress/on_hold requests.
     - `date_from`, `date_to` (YYYY-MM-DD, inclusive) — filtered against
       `created_at` in the server's timezone (UTC).
     With no params, behaves as before: the customer's full history.
@@ -76,6 +76,7 @@ class RepAssignedTasksView(ListAPIView):
                 TaskStatus.PENDING,
                 TaskStatus.CONFIRMED,
                 TaskStatus.IN_PROGRESS,
+                TaskStatus.ON_HOLD,
                 TaskStatus.COMPLETED,
             ],
         ).order_by("-created_at")
@@ -114,6 +115,11 @@ class RepAvailabilityView(APIView):
         return Response({"is_available": rep.is_available})
 
 
+# Representative apps from before "On hold" show such a task as Pending, so the
+# buttons that offers (confirm, dismiss) explain themselves.
+ON_HOLD_MESSAGE = "This task is on hold"
+
+
 class RepConfirmTaskView(APIView):
     permission_classes = [IsAuthenticated, IsRepresentative]
 
@@ -121,6 +127,8 @@ class RepConfirmTaskView(APIView):
         task = ServiceRequest.objects.filter(pk=pk, assigned_representative=request.user.representative).first()
         if task is None:
             return Response({"detail": "Task not found"}, status=http_status.HTTP_404_NOT_FOUND)
+        if task.status == TaskStatus.ON_HOLD:
+            return Response({"detail": ON_HOLD_MESSAGE}, status=http_status.HTTP_400_BAD_REQUEST)
         if task.status != TaskStatus.PENDING:
             return Response({"detail": "Only pending tasks can be confirmed"}, status=http_status.HTTP_400_BAD_REQUEST)
         task.status = TaskStatus.CONFIRMED
@@ -182,6 +190,8 @@ class RepDismissTaskView(APIView):
         task = ServiceRequest.objects.filter(pk=pk, assigned_representative=request.user.representative).first()
         if task is None:
             return Response({"detail": "Task not found"}, status=http_status.HTTP_404_NOT_FOUND)
+        if task.status == TaskStatus.ON_HOLD:
+            return Response({"detail": ON_HOLD_MESSAGE}, status=http_status.HTTP_400_BAD_REQUEST)
         if task.status not in [TaskStatus.PENDING, TaskStatus.CONFIRMED]:
             return Response({"detail": "This task cannot be dismissed"}, status=http_status.HTTP_400_BAD_REQUEST)
 
