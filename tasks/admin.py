@@ -57,10 +57,11 @@ class ServiceRequestListForm(forms.ModelForm):
 
 @admin.register(ServiceRequest)
 class ServiceRequestAdmin(admin.ModelAdmin):
-    list_display = ("id", "service_title", "requested_by", "status", "assigned_representative", "created_at")
+    list_display = ("id", "service_title", "requested_by", "channel", "status", "assigned_representative", "created_at")
     list_editable = ("status", "assigned_representative")  # any status, from the list or the task's page
-    list_filter = ("status",)  # filter to "Dismissed" = instant visibility, satisfies req 2
-    search_fields = ("service_title", "requested_by__name", "requested_by__phone", "location", "details")
+    list_filter = ("status", "channel")  # filter to "Dismissed" = instant visibility, satisfies req 2
+    # The website's chat messages quote the request number ("#51"), so it can be searched too.
+    search_fields = ("=id", "service_title", "requested_by__name", "requested_by__phone", "location", "details")
     autocomplete_fields = ("assigned_representative", "requested_by")
     ordering = ("status", "-created_at")  # dismissed/pending surface near the top by default
     inlines = [TaskDismissalInline]  # full dismissal history per task, satisfies req 3

@@ -1,7 +1,9 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.models import Customer, Representative
@@ -294,3 +296,116 @@ class OnHoldAndAdminStatusTests(TestCase):
         self.task.refresh_from_db()
         self.assertEqual(self.task.status, TaskStatus.ON_HOLD)
         self.assertFalse(TaskDismissal.objects.exists())
+
+
+class ChatRequestTests(TestCase):
+    """The website saves a request when the customer picks WhatsApp or Messenger."""
+
+    URL = "/api/service-requests/"
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="jane@example.com", password="pw")
+        self.customer = Customer.objects.create(user=self.user, name="Jane", phone="01711111111")
+        self.api = APIClient()
+        self.api.force_authenticate(self.user)
+
+    def _pick(self, channel="whatsapp", title="Pick & Drop", **extra):
+        return self.api.post(self.URL, {"service_title": title, "channel": channel, **extra}, format="json")
+
+    def test_picking_an_app_saves_a_pending_request_with_that_app(self):
+        res = self._pick("messenger")
+        self.assertEqual(res.status_code, 201)
+        request = ServiceRequest.objects.get()
+        self.assertEqual((request.requested_by, request.service_title, request.channel, request.status),
+                         (self.customer, "Pick & Drop", "messenger", TaskStatus.PENDING))
+        listed = self.api.get(self.URL).json()[0]
+        self.assertEqual(listed["channel"], "messenger")
+        self.assertIn("updated_at", listed)
+
+    def test_the_phone_number_comes_from_the_profile(self):
+        self._pick()
+        self.assertEqual(ServiceRequest.objects.get().contact_number, "01711111111")
+
+    def test_a_customer_without_a_saved_number_can_still_ask_in_a_chat(self):
+        Customer.objects.filter(pk=self.customer.pk).update(phone="")
+        self.user.refresh_from_db()
+        self.assertEqual(self._pick().status_code, 201)
+        self.assertEqual(ServiceRequest.objects.get().contact_number, "")
+
+    def test_a_request_without_a_chat_still_needs_a_number(self):
+        for body in ({"service_title": "Hall Office"}, {"service_title": "Hall Office", "contact_number": ""}):
+            res = self.api.post(self.URL, body, format="json")
+            self.assertEqual(res.status_code, 400)
+            self.assertIn("contact_number", res.json())
+        self.assertFalse(ServiceRequest.objects.exists())
+
+    def test_the_mobile_apps_form_works_as_before(self):
+        res = self.api.post(self.URL, {
+            "service_title": "Hall Office", "is_custom": False, "details": "Two forms",
+            "contact_number": "01999999999", "preferred_date": None, "location": "",
+        }, format="json")
+        self.assertEqual(res.status_code, 201)
+        request = ServiceRequest.objects.get()
+        self.assertEqual((request.contact_number, request.details, request.channel), ("01999999999", "Two forms", ""))
+
+    def test_an_unknown_app_is_refused(self):
+        res = self._pick("telegram")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("channel", res.json())
+
+    def test_a_visitor_cannot_save_a_request(self):
+        res = APIClient().post(self.URL, {"service_title": "Pick & Drop", "channel": "whatsapp"}, format="json")
+        self.assertEqual(res.status_code, 401)
+
+    def test_picking_again_right_away_keeps_one_request_with_the_latest_app(self):
+        first = self._pick("whatsapp").json()
+        second = self._pick("messenger").json()
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(ServiceRequest.objects.get().channel, "messenger")
+
+    def test_these_are_separate_requests(self):
+        def age(**fields):
+            ServiceRequest.objects.update(**fields)
+
+        rep = Representative.objects.create(user=User.objects.create_user(username="rep@example.com"), name="Rep")
+        cases = {
+            "another service": lambda: self._pick(title="Hall Office"),
+            "a custom request with the same name": lambda: self._pick(is_custom=True),
+            "asked again later": lambda: (age(created_at=timezone.now() - timedelta(minutes=6)), self._pick()),
+            "the first one is already being handled": lambda: (age(status=TaskStatus.CONFIRMED), self._pick()),
+            "the first one was put on hold": lambda: (age(status=TaskStatus.ON_HOLD), self._pick()),
+            "a representative already has the first one": lambda: (age(assigned_representative=rep), self._pick()),
+        }
+        for name, again in cases.items():
+            with self.subTest(name):
+                ServiceRequest.objects.all().delete()
+                self._pick()
+                again()
+                self.assertEqual(ServiceRequest.objects.count(), 2)
+
+    def test_two_customers_asking_for_the_same_service_stay_separate(self):
+        self._pick()
+        other = User.objects.create_user(username="omar@example.com", password="pw")
+        Customer.objects.create(user=other, name="Omar")
+        self.api.force_authenticate(other)
+        self._pick()
+        self.assertEqual(ServiceRequest.objects.count(), 2)
+
+    def test_admin_sees_the_app_and_can_find_and_save_the_request(self):
+        Customer.objects.filter(pk=self.customer.pk).update(phone="")
+        self.user.refresh_from_db()
+        wanted = self._pick("messenger").json()["id"]
+        self._pick("whatsapp", title="Hall Office")
+        self.client.force_login(User.objects.create_superuser(username="admin@example.com", password="pw"))
+        url = "/admin/tasks/servicerequest/"
+
+        self.assertContains(self.client.get(url), "Requested via")
+        for query in (f"?q={wanted}", "?channel=messenger", "?q=Pick"):
+            found = [r.pk for r in self.client.get(url + query).context["cl"].result_list]
+            self.assertEqual(found, [wanted], query)
+
+        form = self.client.get(f"{url}{wanted}/change/").context["adminform"].form
+        data = {name: form[name].value() or "" for name in form.fields if name != "is_custom"}
+        data |= {"details": "From the chat", "dismissals-TOTAL_FORMS": 0, "dismissals-INITIAL_FORMS": 0}
+        self.assertEqual(self.client.post(f"{url}{wanted}/change/", data).status_code, 302)
+        self.assertEqual(ServiceRequest.objects.get(pk=wanted).details, "From the chat")

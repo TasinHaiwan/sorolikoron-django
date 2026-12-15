@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from django.db.models import Count
 from django.shortcuts import render
 from django.utils import timezone
@@ -30,6 +32,10 @@ class HomeBannerListView(ListAPIView):
     queryset = HomeBanner.objects.filter(is_active=True)
 
 
+# Picking a chat app again this soon (WhatsApp didn't open, or they switched to
+# Messenger) means the same request, not a second one.
+REPEAT_WINDOW = timedelta(minutes=5)
+
 ONGOING_STATUSES = [TaskStatus.PENDING, TaskStatus.CONFIRMED, TaskStatus.IN_PROGRESS, TaskStatus.ON_HOLD]
 
 
@@ -41,6 +47,10 @@ class ServiceRequestListCreateView(ListCreateAPIView):
     - `date_from`, `date_to` (YYYY-MM-DD, inclusive) — filtered against
       `created_at` in the server's timezone (UTC).
     With no params, behaves as before: the customer's full history.
+
+    The website also POSTs here when a signed-in customer picks WhatsApp or
+    Messenger, with that `channel`. The details are typed in the chat, so only the
+    title comes along, and the phone number is taken from their profile.
     """
     serializer_class = ServiceRequestCreateSerializer
     permission_classes = [IsAuthenticated, IsCustomer]
@@ -62,7 +72,21 @@ class ServiceRequestListCreateView(ListCreateAPIView):
         return queryset.order_by("-created_at")
 
     def perform_create(self, serializer):
-        serializer.save(requested_by=self.request.user.customer)
+        customer = self.request.user.customer
+        data = serializer.validated_data
+        if data.get("channel"):
+            # With an instance, save() updates that request instead of adding one.
+            serializer.instance = ServiceRequest.objects.filter(
+                requested_by=customer,
+                service_title=data["service_title"],
+                is_custom=data.get("is_custom", False),
+                status=TaskStatus.PENDING,
+                assigned_representative=None,
+                created_at__gte=timezone.now() - REPEAT_WINDOW,
+            ).exclude(channel="").order_by("-created_at").first()
+        serializer.save(
+            requested_by=customer, contact_number=data.get("contact_number") or customer.phone,
+        )
 
 
 class RepAssignedTasksView(ListAPIView):

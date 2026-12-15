@@ -21,6 +21,12 @@ class TaskStatus(models.TextChoices):
     COMPLETED = "completed", "Completed"
     DISMISSED = "dismissed", "Dismissed"
 
+class RequestChannel(models.TextChoices):
+    """The chat app a customer sent the request in from the website."""
+
+    WHATSAPP = "whatsapp", "WhatsApp"
+    MESSENGER = "messenger", "Messenger"
+
 class DismissReason(models.TextChoices):
     CUSTOMER_CANCELLED = "customer_cancelled", "Customer Cancelled"
     OUT_OF_AREA = "out_of_area", "Out of Area"
@@ -82,9 +88,14 @@ class ServiceRequest(models.Model):
     service_title = models.CharField(max_length=255)
     is_custom = models.BooleanField(default=False)
     details = models.TextField(blank=True)
-    contact_number = models.CharField(max_length=20)
+    # Blank when a customer asked in a chat and has no number in their profile.
+    contact_number = models.CharField(max_length=20, blank=True)
     preferred_date = models.DateField(null=True, blank=True)
     location = models.CharField(max_length=255, blank=True)
+    channel = models.CharField(
+        "requested via", max_length=20, choices=RequestChannel.choices, blank=True,
+        help_text="The chat app the customer chose on the website. Look there for the details. Blank if the request came another way.",
+    )
 
     status = models.CharField(
         max_length=30, choices=TaskStatus.choices, default=TaskStatus.PENDING
