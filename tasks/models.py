@@ -10,10 +10,14 @@ class ServiceCategory(models.TextChoices):
     OTHER = "other", "Other"
 
 class TaskStatus(models.TextChoices):
+    """Listed in the order admin sees them. A request starts at PENDING and moves down.
+    ON_HOLD is not a step: admin parks a request there when the customer wants it
+    later, and it then starts again from the beginning."""
+
+    ON_HOLD = "on_hold", "On Hold"  # set by admin only
     PENDING = "pending", "Pending"
     CONFIRMED = "confirmed", "Confirmed"
     IN_PROGRESS = "in_progress", "In Progress"
-    ON_HOLD = "on_hold", "On Hold"  # set by admin only
     COMPLETED = "completed", "Completed"
     DISMISSED = "dismissed", "Dismissed"
 
