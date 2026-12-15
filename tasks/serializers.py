@@ -43,10 +43,18 @@ class ServiceRequestCreateSerializer(serializers.ModelSerializer):
             "contact_number",
             "preferred_date",
             "location",
+            "channel",
             "status",
             "created_at",
+            "updated_at",
         ]
-        read_only_fields = ["id", "status", "created_at"]
+        read_only_fields = ["id", "status", "created_at", "updated_at"]
+
+    def validate(self, attrs):
+        # Without a chat to answer in, a phone number is the only way to reach them.
+        if not attrs.get("channel") and not attrs.get("contact_number"):
+            raise serializers.ValidationError({"contact_number": ["This field is required."]})
+        return attrs
 
 
 class RepTaskSerializer(serializers.ModelSerializer):

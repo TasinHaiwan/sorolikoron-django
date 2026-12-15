@@ -10,12 +10,22 @@ class ServiceCategory(models.TextChoices):
     OTHER = "other", "Other"
 
 class TaskStatus(models.TextChoices):
+    """Listed in the order admin sees them. A request starts at PENDING and moves down.
+    ON_HOLD is not a step: admin parks a request there when the customer wants it
+    later, and it then starts again from the beginning."""
+
+    ON_HOLD = "on_hold", "On Hold"  # set by admin only
     PENDING = "pending", "Pending"
     CONFIRMED = "confirmed", "Confirmed"
     IN_PROGRESS = "in_progress", "In Progress"
-    ON_HOLD = "on_hold", "On Hold"  # set by admin only
     COMPLETED = "completed", "Completed"
     DISMISSED = "dismissed", "Dismissed"
+
+class RequestChannel(models.TextChoices):
+    """The chat app a customer sent the request in from the website."""
+
+    WHATSAPP = "whatsapp", "WhatsApp"
+    MESSENGER = "messenger", "Messenger"
 
 class DismissReason(models.TextChoices):
     CUSTOMER_CANCELLED = "customer_cancelled", "Customer Cancelled"
@@ -78,9 +88,14 @@ class ServiceRequest(models.Model):
     service_title = models.CharField(max_length=255)
     is_custom = models.BooleanField(default=False)
     details = models.TextField(blank=True)
-    contact_number = models.CharField(max_length=20)
+    # Blank when a customer asked in a chat and has no number in their profile.
+    contact_number = models.CharField(max_length=20, blank=True)
     preferred_date = models.DateField(null=True, blank=True)
     location = models.CharField(max_length=255, blank=True)
+    channel = models.CharField(
+        "requested via", max_length=20, choices=RequestChannel.choices, blank=True,
+        help_text="The chat app the customer chose on the website. Look there for the details. Blank if the request came another way.",
+    )
 
     status = models.CharField(
         max_length=30, choices=TaskStatus.choices, default=TaskStatus.PENDING
