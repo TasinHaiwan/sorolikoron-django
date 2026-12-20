@@ -10,6 +10,16 @@ def notify_task_assigned(task):
     )
 
 
+def notify_task_offered(task, representative):
+    dispatch_push(
+        representative.user,
+        title="New task available",
+        body=f"{task.service_title}: the first to confirm gets it.",
+        # The representative app opens the task only for this type.
+        data={"type": "task_assigned", "task_id": task.id},
+    )
+
+
 def notify_task_confirmed(task):
     dispatch_push(
         task.requested_by.user,

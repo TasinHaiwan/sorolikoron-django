@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+from django.db import transaction
 from django.db.models import Count
 from django.shortcuts import render
 from django.utils import timezone
@@ -10,7 +11,8 @@ from rest_framework.generics import ListAPIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework import status as http_status
-from .models import HomeBanner, Service, ServiceRequest, TaskStatus, TaskDismissal
+from . import offers
+from .models import HomeBanner, OfferAnswer, Service, ServiceRequest, TaskStatus, TaskDismissal
 from .notifications import notify_task_completed, notify_task_confirmed, notify_task_started
 from .permissions import IsCustomer, IsRepresentative
 from .serializers import (
@@ -90,12 +92,13 @@ class ServiceRequestListCreateView(ListCreateAPIView):
 
 
 class RepAssignedTasksView(ListAPIView):
+    """The authenticated rep's tasks, plus the ones admin sent them that nobody has
+    confirmed yet (`is_offer`)."""
     permission_classes = [IsAuthenticated, IsRepresentative]
     serializer_class = RepTaskSerializer
 
     def get_queryset(self):
-        return ServiceRequest.objects.filter(
-            assigned_representative=self.request.user.representative,
+        return offers.tasks_for(self.request.user.representative).filter(
             status__in=[
                 TaskStatus.PENDING,
                 TaskStatus.CONFIRMED,
@@ -103,7 +106,7 @@ class RepAssignedTasksView(ListAPIView):
                 TaskStatus.ON_HOLD,
                 TaskStatus.COMPLETED,
             ],
-        ).order_by("-created_at")
+        ).select_related("requested_by").order_by("-created_at")
 
 
 class RepTaskDetailView(RetrieveAPIView):
@@ -111,14 +114,14 @@ class RepTaskDetailView(RetrieveAPIView):
     A single task, scoped to the authenticated rep — used by the rep
     app to resolve a notification-tap deep link to a task. If the task
     has since been dismissed (which clears `assigned_representative`),
-    this correctly 404s; the client should treat that as "no longer
-    assigned to you", not a generic error.
+    or another rep confirmed it first, this correctly 404s; the client
+    should treat that as "no longer yours", not a generic error.
     """
     permission_classes = [IsAuthenticated, IsRepresentative]
     serializer_class = RepTaskSerializer
 
     def get_queryset(self):
-        return ServiceRequest.objects.filter(assigned_representative=self.request.user.representative)
+        return offers.tasks_for(self.request.user.representative)
 
 
 class RepAvailabilityView(APIView):
@@ -145,35 +148,51 @@ ON_HOLD_MESSAGE = "This task is on hold"
 
 
 class RepConfirmTaskView(APIView):
+    """Confirms a task assigned to this rep, or takes one that was sent to several:
+    the first to confirm gets it, the others are told it's taken."""
     permission_classes = [IsAuthenticated, IsRepresentative]
 
     def post(self, request, pk):
-        task = ServiceRequest.objects.filter(pk=pk, assigned_representative=request.user.representative).first()
-        if task is None:
-            return Response({"detail": "Task not found"}, status=http_status.HTTP_404_NOT_FOUND)
-        if task.status == TaskStatus.ON_HOLD:
-            return Response({"detail": ON_HOLD_MESSAGE}, status=http_status.HTTP_400_BAD_REQUEST)
-        if task.status != TaskStatus.PENDING:
-            return Response({"detail": "Only pending tasks can be confirmed"}, status=http_status.HTTP_400_BAD_REQUEST)
-        task.status = TaskStatus.CONFIRMED
-        task.confirmed_at = timezone.now()
-        task.save(update_fields=["status", "confirmed_at", "updated_at"])
+        rep = request.user.representative
+        with transaction.atomic():
+            task, offer = offers.lock_task(pk, rep)
+            if task is None:
+                return Response({"detail": "Task not found"}, status=http_status.HTTP_404_NOT_FOUND)
+            if task.status == TaskStatus.ON_HOLD:
+                return Response({"detail": ON_HOLD_MESSAGE}, status=http_status.HTTP_400_BAD_REQUEST)
+            if task.assigned_representative_id == rep.pk:
+                if task.status != TaskStatus.PENDING:
+                    return Response({"detail": "Only pending tasks can be confirmed"}, status=http_status.HTTP_400_BAD_REQUEST)
+                task.status = TaskStatus.CONFIRMED
+                task.confirmed_at = timezone.now()
+                task.save(update_fields=["status", "confirmed_at", "updated_at"])
+            else:
+                problem = offers.why_not_open(task, offer)
+                if problem:
+                    return Response({"detail": problem}, status=http_status.HTTP_400_BAD_REQUEST)
+                offers.accept(task, offer)
         notify_task_confirmed(task)
         return Response({"status": task.status})
 
 
 class RepUndoConfirmTaskView(APIView):
+    """Takes a confirmation back. A task that was sent to several opens to them again."""
     permission_classes = [IsAuthenticated, IsRepresentative]
 
     def post(self, request, pk):
-        task = ServiceRequest.objects.filter(pk=pk, assigned_representative=request.user.representative).first()
-        if task is None:
-            return Response({"detail": "Task not found"}, status=http_status.HTTP_404_NOT_FOUND)
-        if task.status != TaskStatus.CONFIRMED:
-            return Response({"detail": "Only confirmed tasks can be undone"}, status=http_status.HTTP_400_BAD_REQUEST)
-        task.status = TaskStatus.PENDING
-        task.confirmed_at = None
-        task.save(update_fields=["status", "confirmed_at", "updated_at"])
+        rep = request.user.representative
+        with transaction.atomic():
+            task, offer = offers.lock_task(pk, rep)
+            if task is None or task.assigned_representative_id != rep.pk:
+                return Response({"detail": "Task not found"}, status=http_status.HTTP_404_NOT_FOUND)
+            if task.status != TaskStatus.CONFIRMED:
+                return Response({"detail": "Only confirmed tasks can be undone"}, status=http_status.HTTP_400_BAD_REQUEST)
+            if offer is not None and offer.answer == OfferAnswer.ACCEPTED:
+                offers.undo_accept(task, offer)
+            else:
+                task.status = TaskStatus.PENDING
+                task.confirmed_at = None
+                task.save(update_fields=["status", "confirmed_at", "updated_at"])
         return Response({"status": task.status})
 
 
@@ -208,31 +227,50 @@ class RepCompleteTaskView(APIView):
 
 
 class RepDismissTaskView(APIView):
+    """
+    Gives a task back, with a reason:
+    - sent to several and not confirmed: only this rep is out, the others still have it;
+    - confirmed after being sent to several: it returns to admin as Pending, to send again;
+    - assigned directly by admin: it becomes Dismissed, for admin to reassign.
+    """
     permission_classes = [IsAuthenticated, IsRepresentative]
 
     def post(self, request, pk):
-        task = ServiceRequest.objects.filter(pk=pk, assigned_representative=request.user.representative).first()
-        if task is None:
-            return Response({"detail": "Task not found"}, status=http_status.HTTP_404_NOT_FOUND)
-        if task.status == TaskStatus.ON_HOLD:
-            return Response({"detail": ON_HOLD_MESSAGE}, status=http_status.HTTP_400_BAD_REQUEST)
-        if task.status not in [TaskStatus.PENDING, TaskStatus.CONFIRMED]:
-            return Response({"detail": "This task cannot be dismissed"}, status=http_status.HTTP_400_BAD_REQUEST)
+        rep = request.user.representative
+        with transaction.atomic():
+            task, offer = offers.lock_task(pk, rep)
+            if task is None:
+                return Response({"detail": "Task not found"}, status=http_status.HTTP_404_NOT_FOUND)
+            is_theirs = task.assigned_representative_id == rep.pk
+            if is_theirs and task.status == TaskStatus.ON_HOLD:
+                return Response({"detail": ON_HOLD_MESSAGE}, status=http_status.HTTP_400_BAD_REQUEST)
+            if is_theirs and task.status not in [TaskStatus.PENDING, TaskStatus.CONFIRMED]:
+                return Response({"detail": "This task cannot be dismissed"}, status=http_status.HTTP_400_BAD_REQUEST)
 
-        reason = request.data.get("reason")
-        note = request.data.get("note", "")
-        if not reason:
-            return Response({"detail": "reason is required"}, status=http_status.HTTP_400_BAD_REQUEST)
+            reason = request.data.get("reason")
+            note = request.data.get("note", "")
+            if not reason:
+                return Response({"detail": "reason is required"}, status=http_status.HTTP_400_BAD_REQUEST)
 
-        TaskDismissal.objects.create(
-            service_request=task, representative=request.user.representative, reason=reason, note=note,
-        )
-        task.dismiss_reason = reason
-        task.dismiss_note = note
-        task.status = TaskStatus.DISMISSED
-        task.assigned_representative = None  # frees it up for reassignment
-        task.save()
-        return Response({"status": task.status})
+            if not is_theirs:
+                # Also fine when someone else has just taken it: they didn't want it.
+                # Turning an offer down isn't a TaskDismissal, which counts against
+                # the rep's completion rate.
+                offers.decline(offer, reason, note)
+                return Response({"status": TaskStatus.DISMISSED})
+
+            TaskDismissal.objects.create(service_request=task, representative=rep, reason=reason, note=note)
+            if offer is not None and offer.answer == OfferAnswer.ACCEPTED:
+                offers.decline(offer, reason, note)
+                task.status = TaskStatus.PENDING
+                task.confirmed_at = None
+            else:
+                task.dismiss_reason = reason
+                task.dismiss_note = note
+                task.status = TaskStatus.DISMISSED
+            task.assigned_representative = None  # frees it up for reassignment
+            task.save()
+        return Response({"status": TaskStatus.DISMISSED})
 
 
 class RepReportView(APIView):

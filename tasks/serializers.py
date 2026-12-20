@@ -58,7 +58,12 @@ class ServiceRequestCreateSerializer(serializers.ModelSerializer):
 
 
 class RepTaskSerializer(serializers.ModelSerializer):
+    """A request as its representative sees it, or as one it was sent to does
+    (`is_offer`): they get the customer's number only once it's theirs."""
+
     customer_name = serializers.CharField(source="requested_by.name", read_only=True)
+    contact_number = serializers.SerializerMethodField()
+    is_offer = serializers.SerializerMethodField()
 
     class Meta:
         model = ServiceRequest
@@ -71,6 +76,7 @@ class RepTaskSerializer(serializers.ModelSerializer):
             "preferred_date",
             "location",
             "status",
+            "is_offer",
             "dismiss_reason",
             "dismiss_note",
             "customer_name",
@@ -78,3 +84,9 @@ class RepTaskSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = fields
+
+    def get_is_offer(self, obj):
+        return obj.assigned_representative_id is None
+
+    def get_contact_number(self, obj):
+        return "" if self.get_is_offer(obj) else obj.contact_number

@@ -1,13 +1,20 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Barrier
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.db import connection
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.models import Customer, Representative
-from .models import Service, ServiceRequest, TaskDismissal, TaskStatus
+from . import offers
+from .models import OfferAnswer, Service, ServiceRequest, TaskDismissal, TaskOffer, TaskStatus
+
+# What a request's admin page posts for its read-only tables.
+NO_INLINES = {f"{name}-{key}_FORMS": 0 for name in ("offers", "dismissals") for key in ("TOTAL", "INITIAL")}
 
 
 class TaskLifecycleNotificationTests(TestCase):
@@ -251,7 +258,7 @@ class OnHoldAndAdminStatusTests(TestCase):
         url = f"{self.LIST_URL}{self.task.pk}/change/"
         form = self.client.get(url).context["adminform"].form
         data = {name: form[name].value() or "" for name in form.fields if name != "is_custom"}
-        data |= {"status": "on_hold", "dismissals-TOTAL_FORMS": 0, "dismissals-INITIAL_FORMS": 0}
+        data |= {"status": "on_hold", **NO_INLINES}
         self.assertEqual(self.client.post(url, data).status_code, 302)
         self.task.refresh_from_db()
         self.assertEqual(self.task.status, TaskStatus.ON_HOLD)
@@ -406,6 +413,371 @@ class ChatRequestTests(TestCase):
 
         form = self.client.get(f"{url}{wanted}/change/").context["adminform"].form
         data = {name: form[name].value() or "" for name in form.fields if name != "is_custom"}
-        data |= {"details": "From the chat", "dismissals-TOTAL_FORMS": 0, "dismissals-INITIAL_FORMS": 0}
+        data |= {"details": "From the chat", **NO_INLINES}
         self.assertEqual(self.client.post(f"{url}{wanted}/change/", data).status_code, 302)
         self.assertEqual(ServiceRequest.objects.get(pk=wanted).details, "From the chat")
+
+
+class OfferTestMixin:
+    """One customer's request and three representatives to send it to."""
+
+    def setUp(self):
+        patcher = patch("tasks.notifications.dispatch_push")
+        self.dispatch = patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.customer_user = User.objects.create_user(username="jane@example.com", password="pw")
+        self.customer = Customer.objects.create(user=self.customer_user, name="Jane")
+        self.a, self.b, self.c = (self._rep(name) for name in ("Asha", "Babul", "Chandan"))
+        self.task = ServiceRequest.objects.create(
+            requested_by=self.customer, service_title="Pick & Drop", contact_number="01711111111",
+            details="One parcel", location="Mirpur",
+        )
+
+    def _rep(self, name, **kwargs):
+        user = User.objects.create_user(username=f"{name.lower()}@example.com", password="pw")
+        return Representative.objects.create(user=user, name=name, **{"is_available": True, **kwargs})
+
+    def _api(self, user):
+        client = APIClient()
+        client.force_authenticate(user)
+        return client
+
+    def _act(self, rep, action, **body):
+        return self._api(rep.user).post(f"/api/rep/tasks/{self.task.pk}/{action}/", body, format="json")
+
+    def _seen_by(self, rep):
+        return self._api(rep.user).get("/api/rep/tasks/").json()
+
+    def _state(self):
+        self.task.refresh_from_db()
+        return self.task.status, self.task.assigned_representative
+
+    def _answers(self):
+        return dict(self.task.offers.values_list("representative__name", "answer"))
+
+
+class OfferTests(OfferTestMixin, TestCase):
+    """A request sent to several representatives goes to the first one to confirm."""
+
+    def test_sending_notifies_exactly_the_chosen_ones(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        self.assertEqual([call.args[0] for call in self.dispatch.call_args_list], [self.a.user, self.b.user])
+        # The representative app only opens the task from this type of notification.
+        self.assertEqual(self.dispatch.call_args.kwargs["data"], {"type": "task_assigned", "task_id": self.task.pk})
+        self.assertEqual([len(self._seen_by(rep)) for rep in (self.a, self.b, self.c)], [1, 1, 0])
+
+    def test_the_customer_sees_pending_until_someone_confirms(self):
+        mine = lambda: self._api(self.customer_user).get("/api/service-requests/").json()[0]["status"]
+        offers.send(self.task.pk, [self.a, self.b])
+        self.assertEqual(mine(), "pending")
+        self._act(self.b, "confirm")
+        self.assertEqual(mine(), "confirmed")
+
+    def test_the_phone_number_is_hidden_until_they_confirm(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        url = f"/api/rep/tasks/{self.task.pk}/"
+        for seen in (self._seen_by(self.a)[0], self._api(self.a.user).get(url).json()):
+            self.assertEqual((seen["is_offer"], seen["contact_number"], seen["details"]), (True, "", "One parcel"))
+            self.assertNotIn("01711111111", str(seen))
+        self._act(self.a, "confirm")
+        seen = self._api(self.a.user).get(url).json()
+        self.assertEqual((seen["is_offer"], seen["contact_number"]), (False, "01711111111"))
+
+    def test_the_first_to_confirm_gets_it_and_the_others_lose_it(self):
+        offers.send(self.task.pk, [self.a, self.b, self.c])
+        self.dispatch.reset_mock()
+
+        self.assertEqual(self._act(self.b, "confirm").status_code, 200)
+        self.assertEqual(self._state(), (TaskStatus.CONFIRMED, self.b))
+        self.assertIsNotNone(self.task.confirmed_at)
+        # Only the customer hears about it, and Babul isn't told of a "new task".
+        self.assertEqual([call.args[0] for call in self.dispatch.call_args_list], [self.customer_user])
+
+        late = self._act(self.a, "confirm")
+        self.assertEqual((late.status_code, late.json()["detail"]), (400, offers.TAKEN_MESSAGE))
+        self.assertEqual(self._state(), (TaskStatus.CONFIRMED, self.b))
+        self.assertEqual([len(self._seen_by(rep)) for rep in (self.a, self.b, self.c)], [0, 1, 0])
+        self.assertEqual(self._api(self.a.user).get(f"/api/rep/tasks/{self.task.pk}/").status_code, 404)
+
+    def test_the_one_who_got_it_can_finish_it(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        for action, status in (("confirm", "confirmed"), ("start", "in_progress"), ("complete", "completed")):
+            self.assertEqual(self._act(self.a, action).json(), {"status": status})
+
+    def test_someone_it_was_not_sent_to_cannot_touch_it(self):
+        offers.send(self.task.pk, [self.a])
+        for action in ("confirm", "undo-confirm", "start", "complete", "dismiss"):
+            self.assertEqual(self._act(self.c, action, reason="other").status_code, 404, action)
+        self.assertEqual(self._state(), (TaskStatus.PENDING, None))
+
+    def test_those_who_have_not_confirmed_cannot_start_complete_or_undo(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        self._act(self.a, "confirm")
+        for action in ("undo-confirm", "start", "complete"):
+            self.assertEqual(self._act(self.b, action).status_code, 404, action)
+        self.assertEqual(self._state(), (TaskStatus.CONFIRMED, self.a))
+
+    def test_declining_removes_only_that_representative(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        self.assertEqual(self._act(self.a, "dismiss").status_code, 400)  # a reason is needed
+        self.assertEqual(self._act(self.a, "dismiss", reason="out_of_area", note="Too far").status_code, 200)
+
+        self.assertEqual(self._state(), (TaskStatus.PENDING, None))
+        self.assertEqual([len(self._seen_by(rep)) for rep in (self.a, self.b)], [0, 1])
+        offer = self.task.offers.get(representative=self.a)
+        self.assertEqual((offer.answer, offer.reason, offer.note), (OfferAnswer.DECLINED, "out_of_area", "Too far"))
+        self.assertEqual(self._act(self.a, "confirm").status_code, 400)
+        self.assertEqual(self._act(self.b, "confirm").status_code, 200)
+
+    def test_declining_does_not_count_against_them(self):
+        offers.send(self.task.pk, [self.a])
+        self._act(self.a, "dismiss", reason="other")
+        today = timezone.now().date().isoformat()
+        report = self._api(self.a.user).get(f"/api/rep/report/?date_from={today}&date_to={today}").json()
+        self.assertEqual(report["tasks"]["dismissed"], 0)
+
+    def test_declining_one_that_was_just_taken_changes_nothing_for_the_winner(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        self._act(self.a, "confirm")
+        self.assertEqual(self._act(self.b, "dismiss", reason="other").status_code, 200)
+        self.assertEqual(self._state(), (TaskStatus.CONFIRMED, self.a))
+
+    def test_undoing_a_confirmation_opens_it_to_everyone_again(self):
+        offers.send(self.task.pk, [self.a, self.b, self.c])
+        self._act(self.c, "dismiss", reason="other")
+        self._act(self.a, "confirm")
+        self.assertEqual(self._act(self.a, "undo-confirm").json(), {"status": "pending"})
+        self.assertEqual(self._state(), (TaskStatus.PENDING, None))
+        self.assertIsNone(self.task.confirmed_at)
+        self.assertEqual([len(self._seen_by(rep)) for rep in (self.a, self.b, self.c)], [1, 1, 0])
+        self.assertEqual(self._act(self.b, "confirm").status_code, 200)
+
+    def test_cancelling_after_confirming_returns_it_to_admin(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        self._act(self.a, "confirm")
+        self.assertEqual(self._act(self.a, "dismiss", reason="other", note="Ill").status_code, 200)
+
+        # The customer isn't told it was dismissed, because admin will find someone else.
+        self.assertEqual(self._state(), (TaskStatus.PENDING, None))
+        self.assertIsNone(self.task.confirmed_at)
+        self.assertEqual(self._answers(), {"Asha": "declined", "Babul": "closed"})
+        self.assertEqual(TaskDismissal.objects.get().representative, self.a)
+        # Nobody can take it until admin sends it again.
+        self.assertEqual(self._seen_by(self.b), [])
+        res = self._act(self.b, "confirm")
+        self.assertEqual((res.status_code, res.json()["detail"]), (400, offers.NOT_OPEN_MESSAGE))
+
+        self.assertEqual(offers.send(self.task.pk, [self.b]), [self.b])
+        self.assertEqual(self._act(self.b, "confirm").status_code, 200)
+
+    def test_sending_again_asks_those_who_declined_but_not_those_still_waiting(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        self._act(self.a, "dismiss", reason="out_of_area", note="Too far")
+        self.dispatch.reset_mock()
+        self.assertEqual(offers.send(self.task.pk, [self.a, self.b, self.c]), [self.a, self.c])
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertEqual(set(self._answers().values()), {"waiting"})
+        self.assertEqual(self.task.offers.get(representative=self.a).reason, "")
+
+    def test_a_direct_assignment_still_works_and_ends_the_offers(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        self.task.assigned_representative = self.c
+        self.task.save()
+        self.assertEqual([len(self._seen_by(rep)) for rep in (self.a, self.b, self.c)], [0, 0, 1])
+        self.assertEqual(self._act(self.a, "confirm").json()["detail"], offers.TAKEN_MESSAGE)
+
+        self._act(self.c, "confirm")
+        self._act(self.c, "undo-confirm")  # assigned by admin, so it stays theirs
+        self.assertEqual(self._state(), (TaskStatus.PENDING, self.c))
+        self._act(self.c, "dismiss", reason="other")
+        self.assertEqual(self._state(), (TaskStatus.DISMISSED, None))
+        self.assertEqual([self._seen_by(rep) for rep in (self.a, self.b, self.c)], [[], [], []])
+
+    def test_admin_taking_it_back_does_not_open_it_to_the_others(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        self._act(self.a, "confirm")
+        self.task.refresh_from_db()
+        self.task.assigned_representative = None
+        self.task.status = TaskStatus.PENDING
+        self.task.save()
+        self.assertEqual([self._seen_by(rep) for rep in (self.a, self.b)], [[], []])
+
+    def test_putting_it_on_hold_ends_the_offers_until_admin_sends_it_again(self):
+        offers.send(self.task.pk, [self.a, self.b])
+        for status in (TaskStatus.ON_HOLD, TaskStatus.PENDING):
+            self.task.refresh_from_db()
+            self.task.status = status
+            self.task.save()
+            self.assertEqual(self._seen_by(self.a), [])
+            self.assertEqual(self._act(self.a, "confirm").status_code, 400)
+        self.assertEqual(offers.send(self.task.pk, [self.a]), [self.a])
+        self.assertEqual(len(self._seen_by(self.a)), 1)
+
+    def test_sending_a_parked_or_dismissed_request_starts_it_again(self):
+        for status in (TaskStatus.ON_HOLD, TaskStatus.DISMISSED):
+            with self.subTest(status):
+                ServiceRequest.objects.update(status=status, dismiss_reason="other", dismiss_note="Ill")
+                TaskOffer.objects.all().delete()
+                offers.send(self.task.pk, [self.a])
+                self.assertEqual(self._state(), (TaskStatus.PENDING, None))
+                self.assertEqual(self.task.dismiss_note, "")
+                self.assertEqual(len(self._seen_by(self.a)), 1)
+
+    def test_a_request_someone_has_or_that_is_over_cannot_be_sent(self):
+        for fields in (
+            {"assigned_representative": self.b, "status": TaskStatus.PENDING},
+            {"assigned_representative": self.b, "status": TaskStatus.IN_PROGRESS},
+            {"assigned_representative": None, "status": TaskStatus.COMPLETED},
+        ):
+            with self.subTest(fields):
+                ServiceRequest.objects.update(**fields)
+                self.assertIsNone(offers.send(self.task.pk, [self.a]))
+        self.assertFalse(TaskOffer.objects.exists())
+
+
+class OfferRaceTests(OfferTestMixin, TransactionTestCase):
+    """Uses real, separate database connections, as the live server does."""
+
+    def test_only_one_of_several_confirming_at_the_same_moment_gets_it(self):
+        reps = [self.a, self.b, self.c, *(self._rep(f"Rep{i}") for i in range(3))]
+        offers.send(self.task.pk, reps)
+        for attempt in range(5):
+            together = Barrier(len(reps))
+
+            def confirm(rep):
+                try:
+                    client = self._api(rep.user)
+                    together.wait()
+                    return client.post(f"/api/rep/tasks/{self.task.pk}/confirm/").status_code
+                finally:
+                    connection.close()
+
+            with ThreadPoolExecutor(len(reps)) as pool:
+                codes = list(pool.map(confirm, reps))
+            self.assertEqual(sorted(codes), [200] + [400] * (len(reps) - 1))
+            winner = reps[codes.index(200)]
+            self.assertEqual(self._state(), (TaskStatus.CONFIRMED, winner))
+            self.assertEqual(self._act(winner, "undo-confirm").status_code, 200)
+
+
+class SendFromAdminTests(OfferTestMixin, TestCase):
+    """The admin pages for sending a request and following what happened to it."""
+
+    LIST_URL = "/admin/tasks/servicerequest/"
+
+    def setUp(self):
+        super().setUp()
+        self.away = self._rep("Dipu", is_available=False)
+        self.client.force_login(User.objects.create_superuser(username="admin@example.com", password="pw"))
+        self.page = f"{self.LIST_URL}{self.task.pk}/change/"
+        self.send_page = f"{self.LIST_URL}{self.task.pk}/send/"
+
+    def _send(self, *reps):
+        return self.client.post(self.send_page, {"representatives": [rep.pk for rep in reps]}, follow=True)
+
+    def _tickable(self):
+        return [row["rep"].name for row in self.client.get(self.send_page).context["rows"] if row["can_tick"]]
+
+    def test_admin_ticks_some_and_sends(self):
+        self.assertContains(self.client.get(self.page), self.send_page)
+        self.assertEqual(self._tickable(), ["Asha", "Babul", "Chandan"])
+        self.assertContains(self._send(self.a, self.b), "Sent to Asha, Babul.")
+        self.assertEqual(self._answers(), {"Asha": "waiting", "Babul": "waiting"})
+        self.assertEqual(self._tickable(), ["Chandan"])
+
+    def test_the_list_shows_where_each_request_stands(self):
+        shown = lambda: self.client.get(self.LIST_URL).content.decode()
+        found = lambda value: len(self.client.get(f"{self.LIST_URL}?sent={value}").context["cl"].result_list)
+        self.assertEqual([found(v) for v in ("no", "waiting", "back")], [1, 0, 0])
+        self._send(self.a, self.b)
+        self.assertIn("Waiting for 2 of 2", shown())
+        self.assertEqual([found(v) for v in ("no", "waiting", "back")], [0, 1, 0])
+        self._act(self.a, "dismiss", reason="other")
+        self._act(self.b, "dismiss", reason="other")
+        self.assertIn("Nobody took it", shown())
+        self.assertEqual([found(v) for v in ("no", "waiting", "back")], [0, 0, 1])
+        self._send(self.c)
+        self._act(self.c, "confirm")
+        self.assertIn("3 sent, 1 accepted", shown())
+        self.assertEqual([found(v) for v in ("no", "waiting", "back")], [0, 0, 0])
+
+    def test_the_requests_page_lists_every_answer(self):
+        self._send(self.a, self.b, self.c)
+        self._act(self.a, "dismiss", reason="out_of_area", note="Too far")
+        self._act(self.b, "confirm")
+        html = self.client.get(self.page).content.decode()
+        for text in ("Declined", "Out of Area", "Too far", "Accepted", "Someone else took it first"):
+            self.assertIn(text, html)
+        self.assertNotIn(self.send_page, html)
+
+    def test_sending_needs_at_least_one_who_is_available(self):
+        self.assertContains(self._send(), "Tick at least one representative.")
+        self.assertContains(self._send(self.away), "no longer available")
+        self.assertFalse(TaskOffer.objects.exists())
+
+    def test_a_request_someone_has_explains_why_it_cannot_be_sent(self):
+        self.task.assigned_representative = self.c
+        self.task.save()
+        self.assertContains(self.client.get(self.send_page, follow=True), "Chandan already has this request")
+        self.assertContains(self._send(self.a), "Chandan already has this request")
+        ServiceRequest.objects.update(assigned_representative=None, status=TaskStatus.COMPLETED)
+        self.assertContains(self.client.get(self.send_page, follow=True), "This request is Completed")
+        self.assertFalse(TaskOffer.objects.exists())
+
+    def test_admin_is_told_when_the_details_are_missing(self):
+        self.assertNotContains(self.client.get(self.send_page), "Add them from the chat")
+        ServiceRequest.objects.update(details="", location="")
+        self.assertContains(self.client.get(self.send_page), "The details and location are empty.")
+
+    def test_staff_without_permission_cannot_send(self):
+        staff = User.objects.create_user(username="staff@example.com", password="pw", is_staff=True)
+        self.client.force_login(staff)
+        self.assertEqual(self.client.get(self.send_page).status_code, 403)
+        self.assertEqual(self._send(self.a).status_code, 403)
+        self.client.logout()
+        self.assertEqual(self.client.get(self.send_page).status_code, 302)
+        self.assertFalse(TaskOffer.objects.exists())
+
+    def _open_page(self):
+        """What the admin's browser would send back if Save were pressed untouched."""
+        html = self.client.get(self.page).content.decode()
+        form = self.client.get(self.page).context["adminform"].form
+        data = dict(NO_INLINES)
+        for name in form.fields:
+            if name == "is_custom":
+                continue
+            field, value = form[name], form[name].value()
+            if name == "confirmed_at":
+                parts = field.field.widget.decompress(value)
+                for i, part in enumerate(parts):
+                    text = "" if part is None else str(part)
+                    data[f"{name}_{i}"] = data[f"initial-{name}_{i}"] = text
+                self.assertIn(f'name="initial-{name}_0"', html)
+                continue
+            data[name] = "" if value is None else value
+            if field.field.show_hidden_initial:
+                self.assertIn(f'name="{field.html_initial_name}"', html)
+                data[field.html_initial_name] = data[name]
+        return data
+
+    def test_saving_a_page_opened_before_someone_confirmed_keeps_their_confirmation(self):
+        self._send(self.a, self.b)
+        data = self._open_page()
+        self._act(self.b, "confirm")
+        self.task.refresh_from_db()
+        confirmed_at = self.task.confirmed_at
+
+        res = self.client.post(self.page, {**data, "details": "Two parcels"})
+        self.assertEqual(res.status_code, 302)
+        self.assertEqual(self._state(), (TaskStatus.CONFIRMED, self.b))
+        self.assertEqual((self.task.details, self.task.confirmed_at), ("Two parcels", confirmed_at))
+        self.assertEqual(self._answers(), {"Asha": "waiting", "Babul": "accepted"})
+
+    def test_admin_can_still_change_those_fields_on_the_page(self):
+        data = self._open_page()
+        self.client.post(self.page, {**data, "assigned_representative": self.c.pk})
+        self.assertEqual(self._state(), (TaskStatus.PENDING, self.c))
+        data = self._open_page()
+        self.client.post(self.page, {**data, "status": "completed"})
+        self.assertEqual(self._state(), (TaskStatus.COMPLETED, self.c))

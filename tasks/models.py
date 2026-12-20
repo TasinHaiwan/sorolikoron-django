@@ -2,6 +2,7 @@ from django.db import models
 from accounts.models import Customer, Representative
 from django.db.models.signals import pre_save, post_save
 from django.dispatch import receiver
+from django.utils import timezone
 
 class ServiceCategory(models.TextChoices):
     ELECTRICAL = "electrical", "Electrical"
@@ -26,6 +27,14 @@ class RequestChannel(models.TextChoices):
 
     WHATSAPP = "whatsapp", "WhatsApp"
     MESSENGER = "messenger", "Messenger"
+
+class OfferAnswer(models.TextChoices):
+    """What a representative said to a request admin sent them."""
+
+    WAITING = "waiting", "Waiting for an answer"
+    ACCEPTED = "accepted", "Accepted"
+    DECLINED = "declined", "Declined"
+    CLOSED = "closed", "Closed"  # no longer on offer: it came back to admin, or admin assigned someone
 
 class DismissReason(models.TextChoices):
     CUSTOMER_CANCELLED = "customer_cancelled", "Customer Cancelled"
@@ -132,6 +141,30 @@ class TaskDismissal(models.Model):
     def __str__(self):
         return f"{self.representative} dismissed #{self.service_request_id}"
 
+class TaskOffer(models.Model):
+    """A request admin sent to a representative. It can go to several at once, and
+    the first to confirm gets it (`assigned_representative`). The rules are in
+    tasks/offers.py."""
+
+    service_request = models.ForeignKey(ServiceRequest, on_delete=models.CASCADE, related_name="offers")
+    representative = models.ForeignKey(Representative, on_delete=models.CASCADE, related_name="task_offers")
+    answer = models.CharField(max_length=20, choices=OfferAnswer.choices, default=OfferAnswer.WAITING)
+    reason = models.CharField(max_length=30, choices=DismissReason.choices, blank=True)
+    note = models.TextField(blank=True)
+    sent_at = models.DateTimeField(default=timezone.now)
+    answered_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["sent_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["service_request", "representative"], name="one_offer_per_representative",
+            ),
+        ]
+
+    def __str__(self):
+        return f"#{self.service_request_id} sent to {self.representative}"
+
 @receiver(pre_save, sender=ServiceRequest)
 def reset_status_on_reassignment(sender, instance, **kwargs):
     instance._notify_new_assignment = False
@@ -141,6 +174,13 @@ def reset_status_on_reassignment(sender, instance, **kwargs):
         previous = ServiceRequest.objects.get(pk=instance.pk)
     except ServiceRequest.DoesNotExist:
         return
+    rep_changed = instance.assigned_representative_id != previous.assigned_representative_id
+    status_changed = instance.status != previous.status
+    if rep_changed or (status_changed and instance.assigned_representative_id is None):
+        # Admin assigned it, took it back or changed an unassigned one's status, or a rep
+        # dismissed it. Nobody it was sent to can take it any more, until admin sends it
+        # again. (Confirming an offer, and undoing that, skip this: see tasks/offers.py.)
+        instance.offers.exclude(answer=OfferAnswer.DECLINED).update(answer=OfferAnswer.CLOSED)
     # Whenever admin assigns/replaces to a *new* rep, treat it as a fresh assignment,
     # unless admin also picked a status in the same save: then that choice stands.
     if (instance.assigned_representative_id != previous.assigned_representative_id
