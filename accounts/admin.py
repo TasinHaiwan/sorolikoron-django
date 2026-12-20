@@ -2,6 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.models import User
 from django.utils import timezone
 
+from . import logins
 from .models import (
     Customer, PasswordResetCode, Representative, RepresentativeApplication,
     RepresentativeApplicationStatus, RepresentativeSkill,
@@ -46,15 +47,17 @@ class RepresentativeApplicationAdmin(admin.ModelAdmin):
     def approve_applications(self, request, queryset):
         approved_count = 0
         for application in queryset.filter(status=RepresentativeApplicationStatus.PENDING):
-            user = User.objects.filter(username__iexact=application.email).first()
-            if user is not None and hasattr(user, "representative"):
+            if logins.representative_for(application.email) is not None:
                 continue  # already a representative — needs manual review
-            if user is None:
-                user = User(username=application.email, email=application.email)
-                user.password = application.password_hash
-                user.save()
-            # Otherwise it's a customer applying with the same email: the application
-            # checked their password, and the representative account shares that login.
+            # Its own login, even if the email has a customer account (accounts/logins.py).
+            # One left behind by a deleted representative is reused, with the new password.
+            user = logins.user_for(application.email, logins.REPRESENTATIVE) or User(
+                username=logins.username_for(application.email, logins.REPRESENTATIVE),
+            )
+            user.email = application.email
+            user.password = application.password_hash
+            user.is_active = True
+            user.save()
             Representative.objects.create(user=user, name=application.name)
 
             application.status = RepresentativeApplicationStatus.APPROVED

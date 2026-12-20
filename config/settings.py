@@ -216,6 +216,8 @@ REST_FRAMEWORK = {
         "signup_code_request": "3/min",  # per email (else IP)
         "register": "10/min",  # per email (else IP): guesses at the sign-up code
         "customer_login": "10/min",  # per email (else IP): password guesses
+        "representative_login": "10/min",  # the same, for the representative app
+        "login": "10/min",  # per username (else IP), on the older /api/auth/login/
         "feedback": "10/hour",  # per user
     },
 }
