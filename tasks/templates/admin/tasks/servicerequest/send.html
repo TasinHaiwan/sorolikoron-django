@@ -1,0 +1,69 @@
+{% extends "admin/base_site.html" %}
+{% load admin_urls static %}
+
+{% block extrastyle %}{{ block.super }}<link rel="stylesheet" href="{% static "admin/css/forms.css" %}">{% endblock %}
+
+{% block breadcrumbs %}
+<ol class="breadcrumbs">
+<li><a href="{% url 'admin:index' %}">Home</a></li>
+<li><a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a></li>
+<li><a href="{% url opts|admin_urlname:'changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a></li>
+<li><a href="{% url opts|admin_urlname:'change' task.pk %}">{{ task }}</a></li>
+<li aria-current="page">{{ title }}</li>
+</ol>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+<p>The first one to confirm gets the request. The others then see that it's taken.</p>
+
+<div class="module">
+  <h2>What they will see</h2>
+  <table>
+    <tr><th scope="row">Service</th><td>{{ task.service_title }}</td></tr>
+    <tr><th scope="row">Customer</th><td>{{ task.requested_by.name|default:"—" }}</td></tr>
+    <tr><th scope="row">Details</th><td>{{ task.details|linebreaksbr|default:"—" }}</td></tr>
+    <tr><th scope="row">Location</th><td>{{ task.location|default:"—" }}</td></tr>
+    <tr><th scope="row">Contact number</th><td>Hidden until one of them confirms</td></tr>
+  </table>
+</div>
+
+{% if not task.details or not task.location %}
+<ul class="messagelist"><li class="warning">
+  {% if task.details %}The location is empty.{% elif task.location %}The details are empty.{% else %}The details and location are empty.{% endif %}
+  <a href="{% url opts|admin_urlname:'change' task.pk %}">Add them from the chat</a> first, so they know what they're confirming.
+</li></ul>
+{% endif %}
+{% if restarts %}
+<ul class="messagelist"><li class="warning">This request is {{ task.get_status_display }}. Sending it sets it back to Pending.</li></ul>
+{% endif %}
+
+<form method="post">{% csrf_token %}
+  {% for error in form.representatives.errors %}<p class="errornote">{{ error }}</p>{% endfor %}
+  <div class="module">
+    <table style="width: 100%">
+      <thead><tr>
+        <th scope="col">Send</th><th scope="col">Representative</th><th scope="col">Available</th>
+        <th scope="col">Skills</th><th scope="col">Area</th><th scope="col">This request</th>
+      </tr></thead>
+      <tbody>
+      {% for row in rows %}
+        <tr>
+          <td><input type="checkbox" name="representatives" value="{{ row.rep.pk }}" id="rep-{{ row.rep.pk }}"{% if not row.can_tick %} disabled{% elif row.ticked %} checked{% endif %}></td>
+          <td><label for="rep-{{ row.rep.pk }}">{{ row.rep.name }}</label></td>
+          <td>{{ row.rep.is_available|yesno:"Yes,No" }}</td>
+          <td>{{ row.skills|default:"—" }}</td>
+          <td>{{ row.rep.coverage_area|default:"—" }}</td>
+          <td>{{ row.result|default:"Not sent" }}{% if row.reason %}: {{ row.reason }}{% endif %}</td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="6">There are no representatives yet.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="help">Someone who isn't available can't be ticked. They turn it on in their app, or you can in Representatives.</p>
+  <div class="submit-row"><input type="submit" value="Send" class="default"></div>
+</form>
+</div>
+{% endblock %}
