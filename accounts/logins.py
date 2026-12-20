@@ -30,6 +30,13 @@ def user_for(email, role):
     return User.objects.filter(username__iexact=username_for(email, role)).first()
 
 
+def representative_for(email):
+    """The email's representative login, if it still has its representative profile.
+    Deleting a representative in admin leaves its login behind, which doesn't count."""
+    user = user_for(email, REPRESENTATIVE)
+    return user if user is not None and hasattr(user, "representative") else None
+
+
 def email_of(user):
     """A representative's username without its prefix: the email they sign in with."""
     name = user.username

@@ -102,7 +102,7 @@ class RepresentativeApplicationSerializer(serializers.Serializer):
         return value
 
     def validate(self, attrs):
-        if logins.user_for(attrs["email"], logins.REPRESENTATIVE) is not None:
+        if logins.representative_for(attrs["email"]) is not None:
             raise serializers.ValidationError({"email": ["A representative account already exists for this email."]})
         return attrs
 

@@ -234,9 +234,11 @@ class LegacyLoginView(APIView):
         serializer = LegacyLoginSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         username, password = serializer.validated_data["username"], serializer.validated_data["password"]
-        user = authenticate(request, username=username, password=password) or _sign_in(
-            request, username, password, logins.REPRESENTATIVE,
-        )
+        user = authenticate(request, username=username, password=password)
+        if user is None:
+            user = _sign_in(request, username, password, logins.REPRESENTATIVE)
+            if user is not None and not hasattr(user, "representative"):
+                user = None  # left behind by a deleted representative
         if user is None:
             return Response(_WRONG_LOGIN, status=status.HTTP_401_UNAUTHORIZED)
         refresh = RefreshToken.for_user(user)

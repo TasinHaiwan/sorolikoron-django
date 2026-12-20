@@ -504,6 +504,33 @@ class RepresentativeApplicationWithCustomerEmailTests(TestCase):
         response = self.client.post("/api/auth/representative-login/", {"email": "cust@example.com", "password": "rep-pass-1"})
         self.assertEqual(response.status_code, 200)
 
+    def test_a_deleted_representative_can_apply_again_and_be_approved(self):
+        rep = User.objects.create_user(username="rep@cust@example.com", email="cust@example.com", password="old-rep-pass")
+        Representative.objects.create(user=rep, name="Was a rep")
+        Representative.objects.filter(user=rep).delete()  # what admin's Delete does: the login stays
+
+        self.assertEqual(self._apply(password="again-pass-1").status_code, 201)
+        self._approve()
+        rep.refresh_from_db()
+        self.assertEqual(rep.representative.name, "Cust Rep")
+        self.assertTrue(rep.check_password("again-pass-1"))
+        self.assertFalse(rep.check_password("old-rep-pass"))
+        self.assertEqual(User.objects.filter(username__istartswith="rep@").count(), 1)
+        cache.clear()
+        response = self.client.post("/api/auth/representative-login/", {"email": "cust@example.com", "password": "again-pass-1"})
+        self.assertEqual(response.status_code, 200)
+
+    def test_a_login_left_by_a_deleted_representative_cannot_sign_in(self):
+        rep = User.objects.create_user(username="rep@gone@example.com", email="gone@example.com", password="gone-pass")
+        for path, body in (
+            ("/api/auth/representative-login/", {"email": "gone@example.com", "password": "gone-pass"}),
+            ("/api/auth/login/", {"username": "gone@example.com", "password": "gone-pass"}),
+        ):
+            with self.subTest(path):
+                cache.clear()
+                self.assertEqual(self.client.post(path, body).status_code, 401)
+        self.assertFalse(hasattr(rep, "representative"))
+
     def test_approval_for_a_new_email(self):
         self._apply(email="brand-new@example.com", password="new-pass-1")
         self._approve()
