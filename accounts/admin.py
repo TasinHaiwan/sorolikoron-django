@@ -47,11 +47,16 @@ class RepresentativeApplicationAdmin(admin.ModelAdmin):
     def approve_applications(self, request, queryset):
         approved_count = 0
         for application in queryset.filter(status=RepresentativeApplicationStatus.PENDING):
-            if logins.user_for(application.email, logins.REPRESENTATIVE) is not None:
+            if logins.representative_for(application.email) is not None:
                 continue  # already a representative — needs manual review
             # Its own login, even if the email has a customer account (accounts/logins.py).
-            user = User(username=logins.username_for(application.email, logins.REPRESENTATIVE), email=application.email)
+            # One left behind by a deleted representative is reused, with the new password.
+            user = logins.user_for(application.email, logins.REPRESENTATIVE) or User(
+                username=logins.username_for(application.email, logins.REPRESENTATIVE),
+            )
+            user.email = application.email
             user.password = application.password_hash
+            user.is_active = True
             user.save()
             Representative.objects.create(user=user, name=application.name)
 
