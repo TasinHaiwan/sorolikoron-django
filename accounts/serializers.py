@@ -1,8 +1,9 @@
 from django.contrib.auth.hashers import check_password, make_password
 from django.utils import timezone
 from django.contrib.auth.models import User
-from rest_framework import exceptions, serializers
+from rest_framework import serializers
 
+from . import logins
 from .models import (
     Customer, EmailVerificationCode, RepresentativeApplication, RepresentativeApplicationStatus, RepresentativeSkill,
 )
@@ -18,24 +19,10 @@ class RepresentativeSkillSerializer(serializers.ModelSerializer):
 SIGNUP_CODE_INVALID = "That code is invalid or has expired."
 
 
-class ExistingLoginWithoutCustomer(exceptions.APIException):
-    """The email already has a login (a representative's, say) but no customer
-    account. One email can have one customer and one representative account,
-    sharing one password, so the person signs in with that password instead:
-    CustomerLoginView then adds the customer account."""
-
-    status_code = 409
-    default_detail = "This email already has a Sorolikoron account. Sign in with its password to use it as a customer too."
-    default_code = "existing_account"
-
-
 def _new_account_email(value):
-    value = value.strip().lower()
-    user = User.objects.filter(username__iexact=value).first()
-    if user is not None:
-        if hasattr(user, "customer"):
-            raise serializers.ValidationError("An account already exists for this email.")
-        raise ExistingLoginWithoutCustomer()
+    value = logins.normalize(value)
+    if logins.user_for(value, logins.CUSTOMER) is not None:
+        raise serializers.ValidationError("An account already exists for this email.")
     return value
 
 
@@ -71,7 +58,7 @@ class RegisterSerializer(serializers.Serializer):
 
     def create(self, validated_data):
         user = User.objects.create_user(
-            username=validated_data["email"],
+            username=logins.username_for(validated_data["email"], logins.CUSTOMER),
             email=validated_data["email"],
             password=validated_data["password"],
         )
@@ -90,11 +77,17 @@ class CustomerLoginSerializer(serializers.Serializer):
         return value.strip().lower()
 
 
+class LegacyLoginSerializer(serializers.Serializer):
+    username = serializers.CharField()
+    password = serializers.CharField(write_only=True)
+
+    def validate_username(self, value):
+        return value.strip()
+
+
 class RepresentativeApplicationSerializer(serializers.Serializer):
-    """A customer may apply with the same email: one email can have one customer
-    and one representative account, sharing one password, so they must give
-    that account's password. Approval then adds the representative account to
-    the same login."""
+    """Asks for a representative account. A customer may apply with the same email:
+    the representative account is a separate login, with the password given here."""
 
     name = serializers.CharField(max_length=150)
     email = serializers.EmailField()
@@ -109,14 +102,8 @@ class RepresentativeApplicationSerializer(serializers.Serializer):
         return value
 
     def validate(self, attrs):
-        user = User.objects.filter(username__iexact=attrs["email"]).first()
-        if user is not None:
-            if hasattr(user, "representative"):
-                raise serializers.ValidationError({"email": ["An account already exists for this email."]})
-            if not user.check_password(attrs["password"]):
-                raise serializers.ValidationError(
-                    {"password": ["This email already has a Sorolikoron customer account. Enter that account's password."]}
-                )
+        if logins.user_for(attrs["email"], logins.REPRESENTATIVE) is not None:
+            raise serializers.ValidationError({"email": ["A representative account already exists for this email."]})
         return attrs
 
     def create(self, validated_data):
@@ -129,6 +116,8 @@ class RepresentativeApplicationSerializer(serializers.Serializer):
 
 class PasswordResetRequestSerializer(serializers.Serializer):
     email = serializers.EmailField()
+    # Which account: the website and apps say; older app versions don't.
+    role = serializers.ChoiceField(choices=logins.ROLES, required=False)
 
     def validate_email(self, value):
         return value.strip().lower()
@@ -136,6 +125,7 @@ class PasswordResetRequestSerializer(serializers.Serializer):
 
 class PasswordResetConfirmSerializer(serializers.Serializer):
     email = serializers.EmailField()
+    role = serializers.ChoiceField(choices=logins.ROLES, required=False)
     code = serializers.RegexField(r"^\d{6}$", error_messages={"invalid": "Enter the 6-digit code."})
     new_password = serializers.CharField(min_length=6, write_only=True)
 
